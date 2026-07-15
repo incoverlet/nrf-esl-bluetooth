@@ -1,0 +1,38 @@
+/*
+ * ESL AP (central_esl) devicetree overlay for the nRF52840 USB dongle
+ * (Raytac MDBT50Q-RX). No external flash: we deliberately do NOT define an
+ * "lfs1" fstab node, so main.c mounts the internal Partition-Manager region
+ * "littlefs_storage" instead (see boards/nrf52840dongle_nrf52840.conf).
+ *
+ * Single USB CDC-ACM channel is exposed (debug build 2026-07-15):
+ *   cdc_acm_uart0 -> console + shell
+ * The former cdc_acm_uart1 (SMP / mcumgr) is removed: shell alone drives
+ * command control (Phase 1); SMP image upload is Phase 3. The UART mcumgr
+ * transport is correspondingly disabled in the board .conf.
+ */
+
+/ {
+	chosen {
+		zephyr,console = &cdc_acm_uart0;
+		zephyr,shell-uart = &cdc_acm_uart0;
+	};
+};
+
+&zephyr_udc0 {
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};
+
+/*
+ * The board common dtsi (boards/common/usb/cdc_acm_serial.dtsi) unconditionally
+ * adds its own "board_cdc_acm_uart" CDC-ACM node (status okay). Every okay
+ * cdc-acm-uart node becomes a separate USB CDC interface, so leaving it in would
+ * still enumerate TWO CDCs (board_cdc + cdc0) even after cdc1 is removed.
+ * Disable it so exactly ONE CDC (cdc0 = console/shell) is exposed. Its (now
+ * dangling) board chosen refs zephyr,uart-mcumgr/bt-mon/bt-c2h are unused
+ * (UART mcumgr transport is disabled; BT monitor UART is off).
+ */
+&board_cdc_acm_uart {
+	status = "disabled";
+};

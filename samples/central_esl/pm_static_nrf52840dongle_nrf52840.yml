@@ -1,0 +1,54 @@
+# Static Partition Manager layout for the Raytac MDBT50Q-RX / nRF52840 USB
+# dongle (board target nrf52840dongle/nrf52840).
+#
+# WHY THIS FILE EXISTS
+# --------------------
+# The dongle ships a factory nRF5 USB bootloader that occupies the top 128 KB
+# of internal flash (0xe0000-0x100000, with its settings page at 0xff000).
+# Partition Manager has NO knowledge of that bootloader: with dynamic
+# allocation it treats the whole 0x0-0x100000 flash as free and, because
+# `littlefs_storage` is placed `before: end`, pushes littlefs to the very top
+# at 0xe0000-0x100000 -- right on top of the bootloader. At boot littlefs
+# mounts 0xe0000, reads the bootloader bytes as a corrupt dir pair, and tries
+# to format/erase that protected region -> BusFault (RTT-confirmed 2026-07-15).
+#
+# APP MUST START AT 0x1000 (corrected 2026-07-15 night)
+# -----------------------------------------------------
+# With CONFIG_BOARD_HAS_NRF5_BOOTLOADER=y, NCS force-injects
+# nrf/subsys/partition_manager/pm.yml.nrf5_mbr, which reserves nrf5_mbr at
+# 0x0-0x1000 (the Nordic MBR page) and places `app` immediately after it at
+# 0x1000. This matches zephyr nrf52840dongle Kconfig.defconfig
+# (FLASH_LOAD_OFFSET default 0x1000 when BOARD_HAS_NRF5_BOOTLOADER &&
+# !USE_DT_CODE_PARTITION): the app links right behind the Nordic MBR at 0x1000
+# so the factory nRF5 bootloader loads it. J-Link measurement (plan §8) of the
+# image that actually booted after POR had its vector table at 0x1000.
+#
+# The previous "app@0x2000 + explicit mbr@0x0 + nrf5_mbr@0x1000" layout was
+# wrong: declaring `mbr` here DUPLICATED the 0x0-0x1000 page, so the injected
+# nrf5_mbr got pushed to 0x1000-0x2000 and app to 0x2000. We therefore declare
+# NEITHER `mbr` NOR `nrf5_mbr` -- NCS injects nrf5_mbr@0x0-0x1000 and app lands
+# at 0x1000 dynamically. We only pin the two regions that dynamic PM would
+# otherwise clobber: littlefs (kept below the bootloader) and the bootloader
+# reservation itself.
+#
+#   nrf5_mbr (injected) 0x00000 - 0x01000  (4 KB)   Nordic MBR page
+#   app                 0x01000 - 0xbe000  (dynamic) application (vectors @0x1000)
+#   settings_storage    0xbe000 - 0xc0000  (dynamic) Zephyr NVS (app settings)
+#   littlefs_storage    0xc0000 - 0xe0000  (128 KB) image storage (littlefs)
+#   nrf5_bootloader     0xe0000 - 0x100000 (128 KB) factory nRF5 USB bootloader
+#                                                    (reserved; settings @0xff000)
+#
+# littlefs size is 0x20000, matching CONFIG_PM_PARTITION_SIZE_LITTLEFS in the
+# board .conf.
+
+littlefs_storage:
+  address: 0xc0000
+  end_address: 0xe0000
+  size: 0x20000
+  region: flash_primary
+
+nrf5_bootloader:
+  address: 0xe0000
+  end_address: 0x100000
+  size: 0x20000
+  region: flash_primary
