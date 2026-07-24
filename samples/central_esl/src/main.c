@@ -85,6 +85,13 @@ int ap_image_storage_init(void)
 #if defined(CONFIG_BT_ESL_TAG_STORAGE)
 	struct fs_dir_t dirp;
 
+	/* Telink 호환: 이전 세션 본딩 키/태그 저장소 잔재로 재연결이 반복 실패하는
+	 * 문제 방지 — fs_mount() 직후, load_all_tags_in_storage()가 그 잔재를
+	 * RAM(sync_buf 응답키 등)으로 퍼가기 전에 지워야 한다. 그 전(fs_mount 전)
+	 * 이나 esl_client_init() 직후에 부르면 파일시스템이 아직 마운트 안 돼서
+	 * 무효과였다 — esl_client.h:telink_compat_clear_stale_state() 참고. */
+	telink_compat_clear_stale_state();
+
 	load_all_tags_in_storage(BIT(ESL_GROUPID_RFU_BIT));
 
 	/* Check if TAG_BLE_ADDR_ROOT exists */
@@ -238,6 +245,7 @@ static void pairing_complete(struct bt_conn *conn, bool bonded)
 	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
 	LOG_INF("Pairing completed: %s, bonded: %d", addr, bonded);
+	esl_c_pairing_complete(bt_conn_index(conn));
 }
 
 static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
@@ -332,7 +340,10 @@ static void esl_ap_ping_work_fn(struct k_work *work)
 int main(void)
 {
 	int err;
+	int identity;
 	uint16_t ctrl_version = 0;
+	bt_addr_le_t ap_public_addr;
+	char ap_addr_str[BT_ADDR_LE_STR_LEN];
 
 	err = dk_buttons_init(button_handler);
 	if (err) {
@@ -359,7 +370,34 @@ int main(void)
 		return err;
 	}
 
+	/*
+	 * The known-good Telink AP transfers a PAwR train whose advertiser
+	 * address type is public.  nRF52840 normally exposes its FICR address as
+	 * random static; keep the same address bytes used by this dongle but make
+	 * the identity public so the Telink tag receives an equivalent SyncInfo.
+	 * CONFIG_BT_HCI_VS lets the Zephyr host program this address into SDC
+	 * before Bluetooth is enabled.
+	 */
+	err = bt_addr_le_from_str("EE:10:34:2E:53:93", "public", &ap_public_addr);
+	if (err != 0) {
+		LOG_ERR("Failed to parse AP public identity (err %d)", err);
+		return err;
+	}
+
+	identity = bt_id_create(&ap_public_addr, NULL);
+	if (identity < 0) {
+		LOG_ERR("Failed to create AP public identity (err %d)", identity);
+		return identity;
+	}
+
+	bt_addr_le_to_str(&ap_public_addr, ap_addr_str, sizeof(ap_addr_str));
+	LOG_INF("Configured AP public identity %s (id %d)", ap_addr_str, identity);
+
 	err = bt_enable(NULL);
+	if (err != 0) {
+		LOG_ERR("Bluetooth enable failed (err %d)", err);
+		return err;
+	}
 	if (IS_ENABLED(CONFIG_SETTINGS)) {
 		settings_load();
 	}

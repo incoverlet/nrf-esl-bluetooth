@@ -126,8 +126,10 @@ int load_tag_in_storage(const bt_addr_le_t *ble_addr, struct bt_esl_chrc_data *t
 		tag->past_needed = true;
 	}
 
-	printk("#TAG:0x%04x,%s\n#RSP_KEY:0x", tag->esl_addr, addr);
-	print_hex(tag->esl_rsp_key.key_v, EAD_KEY_MATERIAL_LEN);
+	/* Telink 호환 콘솔용 원본 억제 — 매 연결마다 자동으로 도는 경로(esl_tag_load_work_fn)라
+	 * 늘 노이즈였다. */
+	LOG_HEXDUMP_DBG(tag->esl_rsp_key.key_v, EAD_KEY_MATERIAL_LEN, "#RSP_KEY");
+	LOG_DBG("#TAG:0x%04x,%s", tag->esl_addr, addr);
 out:
 	rc = fs_close(&file);
 	if (rc < 0) {

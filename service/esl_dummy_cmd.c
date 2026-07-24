@@ -23,14 +23,14 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 	switch (sync_pkt_type) {
 	/* type 0 NO OP pkt ,send no operation to broadcast 0xFF */
 	case 0:
-		LOG_INF("type 0 NO OP pkt ,send no operation to broadcast 0xFF");
+		LOG_DBG("type 0 NO OP pkt ,send no operation to broadcast 0xFF");
 		buf[1] = OP_PING;
 		buf[2] = ESL_ADDR_BROADCAST;
 		len = 2 + sizeof(uint8_t);
 		break;
 	/* type 1 led 0 broadcast flashing */
 	case 1:
-		LOG_INF("type 1 broadcast led 0 flashing");
+		LOG_DBG("type 1 broadcast led 0 flashing");
 		buf[1] = OP_LED_CONTROL;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 0;
@@ -48,7 +48,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type 2 led 1 broadcast flashing */
 	case 2:
-		LOG_INF("type 2 broadcast led 1 flashing");
+		LOG_DBG("type 2 broadcast led 1 flashing");
 		buf[1] = OP_LED_CONTROL;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 1;
@@ -66,7 +66,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type 3 led 0 broadcast on */
 	case 3:
-		LOG_INF("type 3 broadcast led 0 on");
+		LOG_DBG("type 3 broadcast led 0 on");
 		buf[1] = OP_LED_CONTROL;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 0;
@@ -84,7 +84,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type 4 led 0 broadcast off */
 	case 4:
-		LOG_INF("type 4 broadcast led 0 off");
+		LOG_DBG("type 4 broadcast led 0 off");
 		buf[1] = OP_LED_CONTROL;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 0;
@@ -102,7 +102,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type 5 led 1 broadcast on */
 	case 5:
-		LOG_INF("type 5 broadcast led 1 on");
+		LOG_DBG("type 5 broadcast led 1 on");
 		buf[1] = OP_LED_CONTROL;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 0;
@@ -120,7 +120,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type 6 led 1 broadcast off */
 	case 6:
-		LOG_INF("type 6 broadcast led 1 off");
+		LOG_DBG("type 6 broadcast led 1 off");
 		buf[1] = OP_LED_CONTROL;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 1;
@@ -138,7 +138,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type 7 display 0 img 0 */
 	case 7:
-		LOG_INF("type 7 broadcast display 0 img 0");
+		LOG_DBG("type 7 broadcast display 0 img 0");
 		buf[1] = OP_DISPLAY_IMAGE;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 0x00;
@@ -147,7 +147,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type 8 display 0 img 1 */
 	case 8:
-		LOG_INF("type 8 broadcast display 0 img 1");
+		LOG_DBG("type 8 broadcast display 0 img 1");
 		buf[1] = OP_DISPLAY_IMAGE;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 0x00;
@@ -158,7 +158,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 	 *  Ask tag to prepare sensor data, need to issue addressed command again
 	 **/
 	case 9:
-		LOG_INF("type 9 broadcast read sensor 0");
+		LOG_DBG("type 9 broadcast read sensor 0");
 		buf[1] = OP_READ_SENSOR_DATA;
 		buf[2] = ESL_ADDR_BROADCAST;
 		buf[3] = 0; /* sensor index 0*/
@@ -166,7 +166,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		break;
 	/* type A ping esl_id~esl_id+7 */
 	case 0xA:
-		LOG_INF("type A ping esl_id 0x%x~0x%x", CONFIG_ESL_CLIENT_DEFAULT_ESL_ID,
+		LOG_DBG("type A ping esl_id 0x%x~0x%x", CONFIG_ESL_CLIENT_DEFAULT_ESL_ID,
 			CONFIG_ESL_CLIENT_DEFAULT_ESL_ID + 7);
 		buf[1] = OP_PING;
 		buf[2] = CONFIG_ESL_CLIENT_DEFAULT_ESL_ID;

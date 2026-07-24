@@ -626,6 +626,7 @@ static int cmd_esl_c_display(const struct shell *shell, size_t argc, char *argv[
 	shell_fprintf(shell, SHELL_NORMAL, "disp_idx %d\n", disp_idx);
 	shell_fprintf(shell, SHELL_NORMAL, "conn_idx %d\n", conn_idx);
 	shell_fprintf(shell, SHELL_NORMAL, "img_idx %d\n", img_idx);
+
 	if (conn_idx == -1) {
 		shell_fprintf(shell, SHELL_ERROR, "can't find match tag with esl_addr 0x%04x\n",
 			      esl_addr);
@@ -640,6 +641,39 @@ static int cmd_esl_c_display(const struct shell *shell, size_t argc, char *argv[
 
 	return bt_esl_c_display_control(esl_c_get_esl_c_obj(), conn_idx, disp_idx, img_idx, timed,
 					abs_time);
+}
+
+/* Telink eslp_ap_demo reference (app_ap.c cmd_ecp_fun / cmd_pawr_send_fun) keeps the
+ * connected-ECP and PAwR-broadcast paths as separate, explicit commands rather than
+ * silently falling back from one to the other - mirror that split here.
+ */
+static int cmd_esl_c_display_pawr(const struct shell *shell, size_t argc, char *argv[])
+{
+	shell_fprintf(shell, SHELL_NORMAL, "Control Tags DISPLAY over PAwR broadcast\n");
+
+	if (argc < 4) {
+		shell_fprintf(shell, SHELL_ERROR,
+			      "no valid parameter <esl_addr> <disp_idx> <img_idx> <abs_time>\n");
+		return -ENOEXEC;
+	}
+
+	uint16_t esl_addr = strtol(argv[1], NULL, 16);
+	uint8_t disp_idx = strtol(argv[2], NULL, 16);
+	uint8_t img_idx = strtol(argv[3], NULL, 16);
+	uint32_t abs_time = 0;
+	bool timed = false;
+
+	shell_fprintf(shell, SHELL_NORMAL, "esl_addr 0x%04x\n", esl_addr);
+	shell_fprintf(shell, SHELL_NORMAL, "disp_idx %d\n", disp_idx);
+	shell_fprintf(shell, SHELL_NORMAL, "img_idx %d\n", img_idx);
+
+	if (argc >= 5) {
+		abs_time = strtoul(argv[4], NULL, 10);
+		shell_fprintf(shell, SHELL_NORMAL, "abs_time %u\n", abs_time);
+		timed = true;
+	}
+
+	return bt_esl_c_display_control_pawr(esl_addr, disp_idx, img_idx, timed, abs_time);
 }
 
 static int cmd_esl_c_refresh_display(const struct shell *shell, size_t argc, char *argv[])
@@ -1581,6 +1615,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD(update_abs, NULL, "ESL AP change TAG absolute timer tick", cmd_esl_c_update_abs),
 	SHELL_CMD(led, NULL, "ESL AP control tag led", cmd_esl_c_led),
 	SHELL_CMD(display, NULL, "ESL AP control tag display", cmd_esl_c_display),
+	SHELL_CMD(display_pawr, NULL, "ESL AP control tag display over PAwR broadcast",
+		  cmd_esl_c_display_pawr),
 	SHELL_CMD(refresh, NULL, "ESL AP refresh tag display", cmd_esl_c_refresh_display),
 	SHELL_CMD(sensor, NULL, "ESL AP read tag sensor", cmd_esl_c_read_sensor),
 	SHELL_CMD(factory, NULL, "ESL AP send factory OP to tag", cmd_esl_c_factory_reset),

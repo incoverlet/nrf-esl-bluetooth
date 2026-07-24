@@ -160,8 +160,9 @@ void dump_sensor_data(const uint8_t *raw, uint16_t len)
 		LOG_WRN("sensor_data length not match %d %d\n", sensor_data_len,
 			(len - ESL_RESPONSE_SENSOR_HEADER));
 	}
-	printk("#SENSOR:1,0x%02x,#DATA:0x", raw[1]);
-	print_hex((uint8_t *)(raw + 2), sensor_data_len);
+	/* Telink 호환 콘솔용 원본 억제 — esl_c_telink_compat_on_ecp_response() 훅이
+	 * Telink 형식으로 대신 낸다. */
+	LOG_HEXDUMP_DBG(raw + 2, sensor_data_len, "#SENSOR data");
 }
 
 void print_binary(uint64_t hex, uint8_t len)
@@ -175,15 +176,16 @@ void print_binary(uint64_t hex, uint8_t len)
 
 void print_basic_state(atomic_t state)
 {
-	printk("SERVICE_NEEDED:%s\n",
-	       atomic_test_bit(&state, ESL_SERVICE_NEEDED_BIT) ? "on" : "off");
-	printk("SYNCHRONIZED:%s\n", atomic_test_bit(&state, ESL_SYNCHRONIZED) ? "on" : "off");
-	printk("ACTIVE_LED:%s\n", atomic_test_bit(&state, ESL_ACTIVE_LED) ? "on" : "off");
-	printk("PENDING_LED_UPDATE:%s\n",
-	       atomic_test_bit(&state, ESL_PENDING_LED_UPDATE) ? "on" : "off");
-	printk("PENDING_DISPLAY_UPDATE:%s\n",
-	       atomic_test_bit(&state, ESL_PENDING_DISPLAY_UPDATE) ? "on" : "off");
-	printk("BASIC_RFU:%s\n", atomic_test_bit(&state, ESL_BASIC_RFU) ? "on" : "off");
+	/* Telink 호환 콘솔용 원본 억제 — 같은 정보를
+	 * esl_c_telink_compat_on_ecp_response() 훅이 Telink 5비트 문자열로 낸다. */
+	LOG_DBG("SERVICE_NEEDED:%s SYNCHRONIZED:%s ACTIVE_LED:%s PENDING_LED_UPDATE:%s "
+		"PENDING_DISPLAY_UPDATE:%s BASIC_RFU:%s",
+		atomic_test_bit(&state, ESL_SERVICE_NEEDED_BIT) ? "on" : "off",
+		atomic_test_bit(&state, ESL_SYNCHRONIZED) ? "on" : "off",
+		atomic_test_bit(&state, ESL_ACTIVE_LED) ? "on" : "off",
+		atomic_test_bit(&state, ESL_PENDING_LED_UPDATE) ? "on" : "off",
+		atomic_test_bit(&state, ESL_PENDING_DISPLAY_UPDATE) ? "on" : "off",
+		atomic_test_bit(&state, ESL_BASIC_RFU) ? "on" : "off");
 }
 
 uint16_t dump_ots_client_handles(char *buf, struct bt_ots_client otc)

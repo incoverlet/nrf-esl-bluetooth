@@ -34,6 +34,7 @@ zephyr_library_sources_ifdef(
 zephyr_library_sources_ifdef(
   CONFIG_ESL_CLIENT_SHELL
   ../../service/esl_client_shell.c
+  ../../service/esl_client_shell_telink_compat.c
   ../../service/esl_dummy_cmd.c)
 zephyr_library_sources_ifdef(CONFIG_BT_ESL_TAG_STORAGE  ../../service/esl_client_tag_storage.c)
 

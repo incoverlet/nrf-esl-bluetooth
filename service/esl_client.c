@@ -35,6 +35,22 @@ CREATE_FLAG(read_sensor_chrc);
 CREATE_FLAG(read_led_chrc);
 CREATE_FLAG(read_chrc);
 CREATE_FLAG(write_chrc);
+/* 2026-07-22 코드 확인: esl_c_write_attr()가 ATT 콜백의 err(진짜 write 성공
+ * 여부, ATT_ERROR_RSP 등)을 완전히 무시하고 SET_FLAG만 했다 — WAIT_FOR_FLAG는
+ * "응답이 왔다"만 보장하지 "성공했다"는 보장을 안 한다. 그래서 태그가 ESL_ADDR/
+ * 키 write를 전부 거부해도 esl_ap_config_work_fn은 그걸 모르고 configure
+ * success를 보고했다(실기로 재현: 태그가 State 0->1도 못 가는데 Nordic은
+ * "success"). 마지막 write의 실제 ATT 에러를 여기 저장해 확인 가능하게 한다. */
+static uint8_t last_write_chrc_err;
+
+/* 2026-07-22 실기로 확인: GATT write 4개는 ATT 레벨에서 전부 성공(err=0)해도,
+ * 태그의 SMP 본딩 절차(Central Identification 등 키 분배)가 아직 안 끝난
+ * 시점에 PAST를 보내면 "Pairing failed reason 9"로 태그 쪽 절차가 깨지고
+ * 연결이 끊긴다 - 태그 로그에도 State 0->1조차 안 찍힌다. main.c의
+ * pairing_complete()(진짜 본딩 완료, SMP 키 분배까지 끝남)가 뜰 때까지
+ * esl_ap_config_work_fn이 기다리게 한다. */
+ATOMIC_DEFINE(bonding_complete, CONFIG_BT_MAX_CONN);
+ATOMIC_DEFINE(discovery_started, CONFIG_BT_MAX_CONN);
 CREATE_FLAG(esl_ots_select_flag);
 CREATE_FLAG(esl_ots_write_flag);
 
@@ -43,8 +59,48 @@ K_SEM_DEFINE(esl_ecp_write_sem, 1, 1);
 K_SEM_DEFINE(esl_read_sem, 0, 1);
 K_SEM_DEFINE(esl_sync_buf_sem, 1, 1);
 
+/* Telink 호환 쉘 계층 훅 — 기본은 no-op, esl_client_shell_telink_compat.c가
+ * 링크되면 강한 심볼로 덮어써서 Telink 프로토콜 문자열을 대신 출력한다.
+ * (esl_client_internal.h 선언 참고) */
+__weak void esl_c_telink_compat_on_scanned(const bt_addr_le_t *addr, int8_t rssi)
+{
+	ARG_UNUSED(addr);
+	ARG_UNUSED(rssi);
+}
+
+__weak void esl_c_telink_compat_on_discovered(uint8_t conn_idx)
+{
+	ARG_UNUSED(conn_idx);
+}
+
+__weak void esl_c_telink_compat_on_configured(uint8_t conn_idx, uint16_t esl_addr, bool success)
+{
+	ARG_UNUSED(conn_idx);
+	ARG_UNUSED(esl_addr);
+	ARG_UNUSED(success);
+}
+
+__weak void esl_c_telink_compat_on_pawr_response(uint8_t group_id, uint8_t esl_id,
+						 const uint8_t *payload, uint16_t len)
+{
+	ARG_UNUSED(group_id);
+	ARG_UNUSED(esl_id);
+	ARG_UNUSED(payload);
+	ARG_UNUSED(len);
+}
+
+__weak void esl_c_telink_compat_on_ecp_response(uint8_t conn_idx, const uint8_t *command,
+						uint16_t len)
+{
+	ARG_UNUSED(conn_idx);
+	ARG_UNUSED(command);
+	ARG_UNUSED(len);
+}
+
 /** Thread for PAwR **/
 #define PAWR_WQ_PRIORITY K_LOWEST_APPLICATION_THREAD_PRIO - 1
+#define TELINK_COMPAT_PAWR_SID 0
+#define TELINK_COMPAT_SCAN_INTERVAL BT_GAP_MS_TO_SCAN_INTERVAL(100)
 static K_THREAD_STACK_DEFINE(pawr_wq_stack_area, KB(4));
 struct k_work_q pawr_work_q;
 
@@ -63,6 +119,14 @@ struct esl_ap_pawr_work_info {
 static struct bt_le_ext_adv *adv_pawr;
 static struct bt_le_ext_adv_cb pawr_cbs;
 static bool is_pawr_init;
+static bool is_pawr_param_set;
+
+static const char telink_compat_ap_name[] = "Telink AP (ESL)";
+static const struct bt_data telink_compat_pawr_ad[] = {
+	BT_DATA(BT_DATA_NAME_COMPLETE, telink_compat_ap_name,
+		sizeof(telink_compat_ap_name) - 1),
+	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_LIMITED | BT_LE_AD_NO_BREDR)),
+};
 
 /** Thread for Configuring Tag **/
 #define AP_CONFIG_PRIORITY K_LOWEST_APPLICATION_THREAD_PRIO
@@ -72,6 +136,7 @@ struct k_work_q ap_config_work_q;
 static struct esl_ap_config_work_info {
 	struct k_work_delayable work;
 	uint8_t conn_idx;
+	bool send_update_complete;
 	struct bt_esl_tag_configure_param param;
 } esl_ap_config_work;
 
@@ -310,13 +375,19 @@ static void esl_ap_resp_fill_buf_work_fn(struct k_work *work)
 		       decrypted_data, esl_payload_len);
 		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len = esl_payload_len;
 
-		printk("#RESPONSE:%03d", group_id);
-		printk("#SLOT:%d,0x", esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_slot);
-		print_hex(decrypted_data, esl_payload_len);
+		/* Telink 호환 콘솔에는 이 원본 진단 출력을 안 내보낸다(실기 Telink는
+		 * 이런 걸 안 찍음) — 같은 정보는 아래 esl_c_telink_compat_on_pawr_response()
+		 * 훅이 Telink 형식으로 내고, 디버깅용 원본은 LOG_DBG(RTT)로만 남긴다. */
+		LOG_DBG("#RESPONSE:%03d #SLOT:%d", group_id,
+			esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_slot);
 
 		LOG_HEXDUMP_DBG(esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data,
 				esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len,
 				"response data");
+
+		esl_c_telink_compat_on_pawr_response(
+			group_id, esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].expect_esl_addr,
+			(const uint8_t *)decrypted_data, (uint16_t)esl_payload_len);
 
 	} else {
 		LOG_WRN("Decrypt EAD (err %d)", err);
@@ -362,8 +433,8 @@ void on_obj_data_written(struct bt_ots_client *ots_inst, struct bt_conn *conn, u
 	uint64_t tag_img_idx = (esl_c_obj_l->gatt[conn_idx].otc.cur_object.id - BT_OTS_OBJ_ID_MIN);
 
 	LOG_DBG("Object 0x%16llx written", esl_c_obj_l->gatt[conn_idx].otc.cur_object.id);
-	printk("#OTS_WRITTEN:1,%02d,%d,%d,0x%08x\n", conn_idx, (uint8_t)tag_img_idx, len,
-	       esl_c_obj_l->gatt[conn_idx].last_image_crc);
+	LOG_DBG("#OTS_WRITTEN:1,%02d,%d,%d,0x%08x", conn_idx, (uint8_t)tag_img_idx, len,
+		esl_c_obj_l->gatt[conn_idx].last_image_crc);
 	SET_FLAG(esl_ots_write_flag);
 }
 
@@ -455,7 +526,7 @@ int esl_c_obj_write_by_name(uint8_t conn_idx, uint8_t tag_img_idx, uint8_t *img_
 		esl_c_obj_l->gatt[conn_idx].otc.cur_object.size.alloc);
 	err = bt_ots_client_write_object_data(&esl_c_obj_l->gatt[conn_idx].otc,
 					      esl_c_obj_l->conn[conn_idx], esl_c_obj_l->img_obj_buf,
-					      size, 0, BT_OTS_OACP_WRITE_OP_MODE_NONE);
+					      size, 0, BT_OTS_OACP_WRITE_OP_MODE_TRUNCATE);
 	if (err) {
 		LOG_ERR("bt_ots_client_write_object_data (err %d)", err);
 		printk("Write Image (err %d)\n", err);
@@ -468,6 +539,59 @@ int esl_c_obj_write_by_name(uint8_t conn_idx, uint8_t tag_img_idx, uint8_t *img_
 
 	return err;
 }
+
+/** Telink 호환: 파일시스템 대신 시리얼로 들어온 바이트를 곧장 OTS로 전송.
+ * esl_c_obj_write_by_name()과 select/write 파이프라인은 같고 "이미지를 어디서
+ * 읽어오는가"만 다르다(파일 -> 호출자가 넘긴 버퍼). */
+int esl_c_obj_write_from_buf(uint8_t conn_idx, uint8_t tag_img_idx, const uint8_t *data, size_t len)
+{
+	int err;
+	uint64_t obj_id = BT_OTS_OBJ_ID_MIN + tag_img_idx;
+	char id_str[BT_OTS_OBJ_ID_STR_LEN];
+
+	if (conn_idx >= CONFIG_BT_MAX_CONN) {
+		LOG_ERR("conn_idx %d out of range", conn_idx);
+		return -EINVAL;
+	}
+	if (len > CONFIG_ESL_IMAGE_FILE_SIZE) {
+		LOG_ERR("image len %zu exceeds buffer %d", len, CONFIG_ESL_IMAGE_FILE_SIZE);
+		return -ENOMEM;
+	}
+
+	bt_ots_obj_id_to_str(obj_id, id_str, sizeof(id_str));
+	UNSET_FLAG(esl_ots_select_flag);
+	err = bt_ots_client_select_id(&esl_c_obj_l->gatt[conn_idx].otc, esl_c_obj_l->conn[conn_idx],
+				      obj_id);
+	if (err) {
+		LOG_ERR("OTS client select %s failed %d", id_str, err);
+		return -ENOENT;
+	}
+
+	WAIT_FOR_FLAG(esl_ots_select_flag);
+	memcpy(esl_c_obj_l->img_obj_buf, data, len);
+	esl_c_obj_l->gatt[conn_idx].last_image_crc = crc32_ieee(esl_c_obj_l->img_obj_buf, len);
+	UNSET_FLAG(esl_ots_write_flag);
+	err = bt_ots_client_write_object_data(&esl_c_obj_l->gatt[conn_idx].otc,
+					      esl_c_obj_l->conn[conn_idx], esl_c_obj_l->img_obj_buf,
+					      len, 0, BT_OTS_OACP_WRITE_OP_MODE_TRUNCATE);
+	if (err) {
+		LOG_ERR("bt_ots_client_write_object_data (err %d)", err);
+		SET_FLAG(esl_ots_write_flag);
+	} else {
+		/* Telink는 ots_chan_send가 들어올 때마다 그 즉시 실제로 무선 전송한다
+		 * (blc_otsc_writeToObjectTransferChannel, app_ap.c:1472-1495) — GUI가
+		 * 마지막 청크를 보낸 시점엔 이미 데이터가 다 나가 있는 셈이라, 곧바로
+		 * ots_chan_close를 불러도 안전하다. Nordic은 bt_ots_client_write_object_data()
+		 * 를 한 번에 호출하고 즉시 리턴하므로, 호출자(cmd_telink_ots_chan_send)가
+		 * "OTS object transfer data sent"를 GUI에 보내는 시점에 실제 전송은
+		 * 아직 안 끝났을 수 있다 — on_obj_data_written()이 SET하는 이 플래그를
+		 * 여기서 기다려 "함수가 반환됐다 = 실제로 다 전송됐다"를 보장한다. */
+		WAIT_FOR_FLAG(esl_ots_write_flag);
+		LOG_DBG("#OTS_WRITE:1,%d,%d,<buf>", conn_idx, tag_img_idx);
+	}
+
+	return err;
+}
 /* OTS client related end*/
 
 static void lookup_bond_peer(const struct bt_bond_info *info, void *user_data)
@@ -476,6 +600,30 @@ static void lookup_bond_peer(const struct bt_bond_info *info, void *user_data)
 
 	bt_addr_le_to_str(&info->addr, addr, sizeof(addr));
 	printk("\nBonded TAG\t\t%s", addr);
+}
+
+struct bond_lookup_ctx {
+	const bt_addr_le_t *peer;
+	bool found;
+};
+
+static void lookup_matching_bond(const struct bt_bond_info *info, void *user_data)
+{
+	struct bond_lookup_ctx *ctx = user_data;
+
+	if (bt_addr_le_eq(&info->addr, ctx->peer)) {
+		ctx->found = true;
+	}
+}
+
+static bool peer_is_bonded(const bt_addr_le_t *peer)
+{
+	struct bond_lookup_ctx ctx = {
+		.peer = peer,
+	};
+
+	bt_foreach_bond(BT_ID_DEFAULT, lookup_matching_bond, &ctx);
+	return ctx.found;
 }
 
 void bt_esl_c_bond_dump(void *user_data)
@@ -860,7 +1008,8 @@ static void esl_ap_disc_work_fn(struct k_work *work)
 	case DISCOVERY_STATE_COUNT:
 		/* Wait PNPID read finished*/
 		k_sem_take(&esl_read_sem, K_SECONDS(10));
-		printk("#DISCOVERY: 1,0x%02x\n", disc_work->conn_idx);
+		LOG_DBG("#DISCOVERY: 1,0x%02x", disc_work->conn_idx);
+		esl_c_telink_compat_on_discovered(disc_work->conn_idx);
 		if (IS_ENABLED(CONFIG_BT_ESL_AP_AUTO_PAST_TAG)) {
 			if (esl_c_past_unsynced_tag(disc_work->conn_idx) == 0) {
 				LOG_INF("Auto PAST succeeded");
@@ -1085,6 +1234,24 @@ static void exchange_func(struct bt_conn *conn, uint8_t err, struct bt_gatt_exch
 	esl_discovery_start(bt_conn_index(conn));
 }
 
+static void start_mtu_and_discovery(struct bt_conn *conn)
+{
+	static struct bt_gatt_exchange_params exchange_params[CONFIG_BT_MAX_CONN];
+	uint8_t conn_idx = bt_conn_index(conn);
+	int err;
+
+	if (atomic_test_and_set_bit(discovery_started, conn_idx)) {
+		return;
+	}
+
+	exchange_params[conn_idx].func = exchange_func;
+	err = bt_gatt_exchange_mtu(conn, &exchange_params[conn_idx]);
+	if (err != 0) {
+		atomic_clear_bit(discovery_started, conn_idx);
+		LOG_WRN("MTU exchange failed (err %d)", err);
+	}
+}
+
 static void scan_filter_no_match(struct bt_scan_device_info *device_info, bool connectable)
 {
 	int err;
@@ -1122,6 +1289,9 @@ static void scan_filter_match(struct bt_scan_device_info *device_info,
 	if (ret < 0) {
 		LOG_ERR("Add tag to scanned list failed (%d)", ret);
 	}
+
+	/* Telink 호환: 중복(ret==0)이어도 GUI 스캔 목록엔 계속 보여야 하므로 매번 emit */
+	esl_c_telink_compat_on_scanned(device_info->recv_info->addr, device_info->recv_info->rssi);
 }
 
 static void scan_connecting_error(struct bt_scan_device_info *device_info)
@@ -1151,7 +1321,7 @@ static void connected(struct bt_conn *conn, uint8_t conn_err)
 	atomic_clear_bit(&esl_c_obj_l->acl_state, ESL_C_CONNECTING);
 	if (conn_err) {
 		LOG_INF("Failed to connect to %s (err %d)", addr, conn_err);
-		printk("Connected Failed:Conn_idx:%02d\n", conn_idx);
+		LOG_DBG("Connected Failed:Conn_idx:%02d", conn_idx);
 		bt_conn_unref(esl_c_obj_l->conn[conn_idx]);
 #if defined(CONFIG_BT_ESL_AP_AUTO_MODE)
 		k_sem_give(&sem_auto_config);
@@ -1159,8 +1329,27 @@ static void connected(struct bt_conn *conn, uint8_t conn_err)
 		goto scan;
 	}
 
-	printk("Connected:Conn_idx:%02d\n", conn_idx);
+	LOG_DBG("Connected:Conn_idx:%02d", conn_idx);
 	LOG_INF("Connected: %s", addr);
+	atomic_clear_bit(discovery_started, conn_idx);
+	if (peer_is_bonded(peer)) {
+		atomic_set_bit(bonding_complete, conn_idx);
+		LOG_INF("Existing bond found; discovery will start after encryption");
+	} else {
+		atomic_clear_bit(bonding_complete, conn_idx);
+		LOG_INF("New pairing; waiting for SMP key distribution before discovery");
+	}
+
+	/* 2026-07-22: le_param_updated는 "재협상이 일어났을 때만" 찍히므로,
+	 * 연결이 처음 성사된 시점의 실제 파라미터도 같이 남겨야 전후 비교가
+	 * 된다(재협상이 아예 없었는데도 처음부터 느린 값으로 붙었을 가능성도
+	 * 배제 못 하므로). */
+	struct bt_conn_info conn_info;
+
+	if (bt_conn_get_info(conn, &conn_info) == 0 && conn_info.type == BT_CONN_TYPE_LE) {
+		LOG_INF("Initial conn params: interval %d latency %d timeout %d",
+			conn_info.le.interval, conn_info.le.latency, conn_info.le.timeout);
+	}
 
 #if defined(CONFIG_BT_ESL_TAG_STORAGE)
 	esl_tag_load_work.ble_addr = peer;
@@ -1183,16 +1372,8 @@ static void connected(struct bt_conn *conn, uint8_t conn_err)
 			LOG_WRN("Failed to set security: %d", err);
 		}
 	} else {
-		static struct bt_gatt_exchange_params exchange_params;
-
-		exchange_params.func = exchange_func;
-		err = bt_gatt_exchange_mtu(conn, &exchange_params);
-		if (err != 0) {
-			/** See zephyr\include\zephyr\bluetooth\att.h Error codes for Error response
-			 * PDU
-			 **/
-			LOG_WRN("MTU exchange failed (err %d)", err);
-		}
+		atomic_set_bit(bonding_complete, conn_idx);
+		start_mtu_and_discovery(conn);
 	}
 
 	if (IS_ENABLED(CONFIG_BT_ESL_LED_INDICATION)) {
@@ -1225,7 +1406,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 
 	memset(esl_c_obj_l->gatt[conn_idx].esl_device.esl_rsp_key.key_v, 0, EAD_KEY_MATERIAL_LEN);
 	bt_conn_unref(esl_c_obj_l->conn[conn_idx]);
-	printk("Disconnected:Conn_idx:0x%02X (reason 0x%02x)\n", bt_conn_index(conn), reason);
+	LOG_DBG("Disconnected:Conn_idx:0x%02X (reason 0x%02x)", bt_conn_index(conn), reason);
 #if defined(CONFIG_BT_ESL_DEMO_SECURITY)
 	bt_unpair(BT_ID_DEFAULT, bt_conn_get_dst(conn));
 #endif
@@ -1261,24 +1442,119 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 	}
 
 	if (err != BT_SECURITY_ERR_SUCCESS) {
-		err = bt_conn_set_security(conn, esl_ap_security_level | BT_SECURITY_FORCE_PAIR);
+		/* 2026-07-22 코드 대조로 확인: Telink app_host_event_callback의
+		 * GAP_EVT_SMP_PAIRING_FAIL 핸들러(app.c:117-130)는 실패를 로그만
+		 * 남기고 central_smp_pending을 지울 뿐 스스로 재페어링을 하지
+		 * 않는다 - 다음 연결/페어링은 전적으로 GUI가 새 명령을 내려야
+		 * 시작된다. Nordic만 여기서 즉시 강제 재페어링(FORCE_PAIR)을
+		 * 걸었는데, 실기 로그에서 이게 반복적인 연결/페어링실패/재연결
+		 * 루프(Security failed -> force pair -> 또 실패 -> ...)를 만드는
+		 * 정황이 여러 차례 확인돼 Telink처럼 자동 재시도를 없앤다. */
 		LOG_WRN("Security failed: %s level %u err %d", addr, level, err);
-		LOG_WRN("force pair");
 	} else {
-		static struct bt_gatt_exchange_params exchange_params;
-
 		LOG_INF("Security changed: %s level %u", addr, level);
-		exchange_params.func = exchange_func;
-		err = bt_gatt_exchange_mtu(conn, &exchange_params);
-		if (err != 0) {
-			/** See zephyr\include\zephyr\bluetooth\att.h for error response PDU
-			 **/
-			LOG_WRN("MTU exchange failed (err %d)", err);
+		if (atomic_test_bit(bonding_complete, bt_conn_index(conn))) {
+			start_mtu_and_discovery(conn);
+		} else {
+			LOG_INF("Encryption enabled; waiting for SMP key distribution");
 		}
 	}
 }
+
+void esl_c_pairing_complete(uint8_t conn_idx)
+{
+	if (conn_idx >= CONFIG_BT_MAX_CONN) {
+		return;
+	}
+
+	atomic_set_bit(bonding_complete, conn_idx);
+	LOG_INF("SMP key distribution complete for conn_idx %u", conn_idx);
+	if (check_ble_connection(esl_c_obj_l->conn[conn_idx])) {
+		start_mtu_and_discovery(esl_c_obj_l->conn[conn_idx]);
+	}
+}
+/* 2026-07-22 실기로 확인: Nordic엔 le_param_req 콜백이 없어서 Zephyr 기본
+ * 동작(문서: "If the application does not have this callback then the
+ * default is to accept the parameters")대로 태그가 연결 직후 더 느린 interval
+ * 로 재협상 요청을 하면 그냥 받아들였다 - 그 결과 등록/PAST 구간의 GATT
+ * discovery 각 단계가 초당 하나씩 걸릴 정도로 느려졌고, 그 사이 SMP 절차가
+ * 밀려 "Pairing failed reason 9"로 깨지는 정황과 겹친다(태그 로그 실측:
+ * Telink AP로는 등록 전체가 1초 안에 끝나는데 Nordic은 discovery 한 단계에만
+ * 2초 안팎). 무조건 거부하면 협상 자체가 안 돼 태그가 계속 재요청하거나
+ * 다른 문제를 일으킬 수 있으므로, 제안된 interval이 우리가 등록 구간에
+ * 쓰는 값(CONFIG_ESL_SUBEVENT_INTERVAL)보다 느리면 그 값으로 낮춰서(자르기)
+ * 수락한다 - 태그의 다른 파라미터(latency/timeout)는 그대로 존중한다. */
+static bool le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
+{
+	ARG_UNUSED(conn);
+
+	LOG_INF("Peer requested conn param update: interval %d-%d latency %d timeout %d",
+		param->interval_min, param->interval_max, param->latency, param->timeout);
+
+	if (param->interval_min > CONFIG_ESL_SUBEVENT_INTERVAL) {
+		param->interval_min = CONFIG_ESL_SUBEVENT_INTERVAL;
+	}
+	if (param->interval_max > CONFIG_ESL_SUBEVENT_INTERVAL) {
+		param->interval_max = CONFIG_ESL_SUBEVENT_INTERVAL;
+	}
+	if (param->interval_min > param->interval_max) {
+		param->interval_min = param->interval_max;
+	}
+
+	return true;
+}
+
+static void le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency,
+			     uint16_t timeout)
+{
+	ARG_UNUSED(conn);
+
+	LOG_INF("Conn params updated: interval %d latency %d timeout %d", interval, latency,
+		timeout);
+}
+
+#if defined(CONFIG_BT_USER_DATA_LEN_UPDATE)
+static void le_data_len_updated(struct bt_conn *conn, struct bt_conn_le_data_len_info *info)
+{
+	LOG_INF("LE data length updated: conn_idx %u TX %u RX %u", bt_conn_index(conn),
+		info->tx_max_len, info->rx_max_len);
+}
+#endif
+
+#if defined(CONFIG_BT_REMOTE_INFO)
+static void remote_info_available(struct bt_conn *conn,
+				  struct bt_conn_remote_info *remote_info)
+{
+	const uint8_t *features;
+
+	if (remote_info->type != BT_CONN_TYPE_LE || remote_info->le.features == NULL) {
+		LOG_WRN("Remote info unavailable for LE conn_idx %u", bt_conn_index(conn));
+		return;
+	}
+
+	features = remote_info->le.features;
+	LOG_INF("REMOTE_LE_FEATURES conn_idx %u: %02x %02x %02x %02x %02x %02x %02x %02x",
+		bt_conn_index(conn), features[0], features[1], features[2], features[3],
+		features[4], features[5], features[6], features[7]);
+	LOG_INF("REMOTE_PAST_RECV(bit25)=%u REMOTE_PAWR_SCANNER(bit44)=%u",
+		BT_FEAT_LE_PAST_RECV(features) != 0,
+		BT_FEAT_LE_PAWR_SCANNER(features) != 0);
+}
+#endif
+
 static struct bt_conn_cb conn_callbacks = {
-	.connected = connected, .disconnected = disconnected, .security_changed = security_changed};
+	.connected = connected,
+	.disconnected = disconnected,
+	.security_changed = security_changed,
+	.le_param_req = le_param_req,
+	.le_param_updated = le_param_updated,
+#if defined(CONFIG_BT_USER_DATA_LEN_UPDATE)
+	.le_data_len_updated = le_data_len_updated,
+#endif
+#if defined(CONFIG_BT_REMOTE_INFO)
+	.remote_info_available = remote_info_available,
+#endif
+};
 void mtu_updated(struct bt_conn *conn, uint16_t tx, uint16_t rx)
 {
 	LOG_DBG("Updated MTU: TX: %d RX: %d bytes\n", tx, rx);
@@ -1362,25 +1638,26 @@ static void ecp_rsp_handler(uint8_t conn_idx, struct bt_esl_client *esl_obj, con
 
 	LOG_DBG("received ECP resp for OP 0x%02x, ecp len %d\n", ecp_command[0],
 		esl_c_obj_l->gatt[conn_idx].ecp_write_params.length);
+	/* Telink 호환 콘솔에는 이 원본 "#TOKEN:" 진단 출력들을 안 내보낸다 — 같은
+	 * 정보는 esl_c_telink_compat_on_ecp_response() 훅이 Telink 형식으로 낸다.
+	 * 디버깅용 원본은 LOG_DBG(RTT)로만 남긴다. */
 	switch (command[0]) {
 	case OP_ERR:
-		LOG_DBG("OP_ERR\n");
-		printk("#ECP_ERR:0x%02x,%s\n", command[1], esl_rcp_error_to_string(command[1]));
+		LOG_DBG("#ECP_ERR:0x%02x,%s for written OP 0x%02x", command[1],
+			esl_rcp_error_to_string(command[1]), ecp_command[0]);
 		if (command[1] == ERR_RETRY) {
 			LOG_WRN("TODO:AUTO retry\n");
 		}
 
 		break;
 	case OP_LED_STATE:
-		LOG_DBG("OP_LED_STATE\n");
-		printk("#LED:%02d\n", command[1]);
+		LOG_DBG("#LED:%02d", command[1]);
 		break;
 	case OP_BASIC_STATE:
-		LOG_DBG("OP_BASIC_STATE\n");
 		esl_obj->gatt[conn_idx].basic_state = sys_get_le16(command + 1);
-		printk("#BASIC_STATE:1,0x%04x,0x%04lx\n",
-		       esl_c_obj_l->gatt[conn_idx].esl_device.esl_addr,
-		       esl_obj->gatt[conn_idx].basic_state);
+		LOG_DBG("#BASIC_STATE:1,0x%04x,0x%04lx",
+			esl_c_obj_l->gatt[conn_idx].esl_device.esl_addr,
+			esl_obj->gatt[conn_idx].basic_state);
 		print_basic_state((atomic_t)esl_obj->gatt[conn_idx].basic_state);
 		if (ecp_command[0] == OP_UNASSOCIATE) {
 			bt_c_esl_post_unassociate(esl_c_obj_l->pending_unassociated_tag);
@@ -1388,27 +1665,24 @@ static void ecp_rsp_handler(uint8_t conn_idx, struct bt_esl_client *esl_obj, con
 
 		break;
 	case OP_DISPLAY_STATE:
-		LOG_DBG("OP_DISPLAY_STATE\n");
-		printk("#DISPLAY:%02d,%02d\n", command[1], command[2]);
+		LOG_DBG("#DISPLAY:%02d,%02d", command[1], command[2]);
 		break;
 	default:
 		if (command[0] & OP_SENSOR_VALUE_STATE_MASK) {
-			LOG_DBG("OP_SENSOR_VALUE\n");
+			LOG_DBG("OP_SENSOR_VALUE");
 			/* get some sensor data here */
 			dump_sensor_data(command, len);
 		} else if (command[0] & OP_VENDOR_SPECIFIC_STATE_MASK) {
-			LOG_DBG("OP_VENDOR_SPECIFIC_STATE_MASK\n");
 			LOG_HEXDUMP_DBG(command, len, "vender value");
-			printk("#VENDOR:");
-			print_hex(command, (len - 2));
 		} else {
-			LOG_DBG("OP_ERR\n");
-			printk("#ECP_ERR:0x%02x,%s\n", command[1],
-			       esl_rcp_error_to_string(command[1]));
+			LOG_DBG("#ECP_ERR:0x%02x,%s for written OP 0x%02x", command[1],
+				esl_rcp_error_to_string(command[1]), ecp_command[0]);
 		}
 
 		break;
 	}
+
+	esl_c_telink_compat_on_ecp_response(conn_idx, command, len);
 }
 
 static uint8_t on_ecp_received(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
@@ -1432,6 +1706,7 @@ static void esl_c_write_attr(struct bt_conn *conn, uint8_t err,
 			     struct bt_gatt_write_params *write_params)
 {
 	LOG_DBG("esl_c_write_attr %d err 0x%02x\n", write_params->length, err);
+	last_write_chrc_err = err;
 	SET_FLAG(write_chrc);
 }
 
@@ -2130,8 +2405,9 @@ int bt_esl_c_read_chrc(struct bt_esl_client *esl_c, uint8_t conn_idx)
 	return 0;
 }
 
-/* Prerequisitere connect and discover service */
-void bt_esl_configure(uint8_t conn_idx, uint16_t esl_addr)
+/* Prerequisite: connect and discover service. */
+static void bt_esl_configure_start(uint8_t conn_idx, uint16_t esl_addr,
+				   bool send_update_complete)
 {
 	if (conn_idx >= CONFIG_BT_MAX_CONN) {
 		LOG_ERR("conn_idx %d out of range", conn_idx);
@@ -2139,8 +2415,19 @@ void bt_esl_configure(uint8_t conn_idx, uint16_t esl_addr)
 	}
 
 	esl_ap_config_work.conn_idx = conn_idx;
+	esl_ap_config_work.send_update_complete = send_update_complete;
 	esl_ap_config_work.param.esl_addr = esl_addr;
 	k_work_schedule_for_queue(&ap_config_work_q, &esl_ap_config_work.work, K_NO_WAIT);
+}
+
+void bt_esl_configure(uint8_t conn_idx, uint16_t esl_addr)
+{
+	bt_esl_configure_start(conn_idx, esl_addr, true);
+}
+
+void bt_esl_configure_provision_only(uint8_t conn_idx, uint16_t esl_addr)
+{
+	bt_esl_configure_start(conn_idx, esl_addr, false);
 }
 
 int bt_esl_c_write_esl_addr(uint8_t conn_idx, uint16_t esl_addr)
@@ -2284,6 +2571,12 @@ static int bt_esl_c_ecp_command_send(struct bt_esl_client *esl_c, uint8_t *comma
 		WAIT_FOR_FLAG(write_chrc);
 		if (err != 0) {
 			LOG_ERR("GATT ECP write problem (err:%d)", err);
+		} else if (last_write_chrc_err != 0) {
+			/* bt_gatt_write() 자체는 큐잉에 성공했어도 ATT 응답이 에러일 수
+			 * 있다 - 이 경우도 실패로 취급해 호출자(esl_ap_config_work_fn의
+			 * OP_UPDATE_COMPLETE 등)가 알 수 있게 한다. */
+			LOG_ERR("GATT ECP write rejected (att_err:0x%02x)", last_write_chrc_err);
+			err = last_write_chrc_err;
 		}
 	}
 
@@ -2343,6 +2636,29 @@ int bt_esl_c_display_control(struct bt_esl_client *esl_c, uint8_t conn_idx, uint
 		err = bt_esl_c_ecp_command_send(esl_c, command, OP_DISPLAY_IMAGE, conn_idx);
 	}
 	return err;
+}
+
+int bt_esl_c_display_control_pawr(uint16_t esl_addr, uint8_t disp_idx, uint8_t img_idx, bool timed,
+				  uint32_t abs_time)
+{
+	uint8_t command[ESL_ECP_COMMAND_MAX_LEN];
+	uint8_t len;
+
+	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+	command[1] = LOW_BYTE(esl_addr);
+	command[2] = disp_idx;
+	command[3] = img_idx;
+
+	if (timed) {
+		command[0] = OP_DISPLAY_TIMED_IMAGE;
+		memcpy(&command[ESL_OP_HEADER_LEN + 2], &abs_time, sizeof(abs_time));
+		len = ESL_OP_HEADER_LEN + 2 + sizeof(abs_time);
+	} else {
+		command[0] = OP_DISPLAY_IMAGE;
+		len = ESL_OP_HEADER_LEN + 2;
+	}
+
+	return esl_c_push_sync_buf(command, len, GROUPID_BYTE(esl_addr));
 }
 
 int bt_esl_c_refresh_display(struct bt_esl_client *esl_c, uint8_t conn_idx, uint8_t disp_idx)
@@ -2410,6 +2726,103 @@ int bt_esl_c_update_complete(struct bt_esl_client *esl_c, uint8_t conn_idx)
 	return err;
 }
 
+int bt_esl_c_update_complete_no_rsp(struct bt_esl_client *esl_c, uint8_t conn_idx)
+{
+	uint8_t command[2];
+
+	if (conn_idx >= CONFIG_BT_MAX_CONN) {
+		return -EINVAL;
+	}
+	if (!check_ble_connection(esl_c->conn[conn_idx])) {
+		return -ENOTCONN;
+	}
+
+	command[0] = OP_UPDATE_COMPLETE;
+	command[1] = LOW_BYTE(esl_c->gatt[conn_idx].esl_device.esl_addr);
+	return bt_gatt_write_without_response(
+		esl_c->conn[conn_idx],
+		esl_c->gatt[conn_idx].gatt_handles.handles[HANDLE_ECP],
+		command, sizeof(command), false);
+}
+
+/* ── Telink 호환 계층용 PAwR 브로드캐스트 변형 ──
+ * bt_esl_c_display_control_pawr()와 동일 패턴: ECP 프레임을 직접 조립해
+ * esl_c_push_sync_buf()로 그룹 방송 큐에 넣는다(ACL 연결 불필요). 프레임
+ * 배치(opcode/esl_addr_low/payload)는 각 GATT 버전(bt_esl_c_ping_op 등)이
+ * bt_esl_c_ecp_command_send()에 넘기는 것과 동일 — 그쪽은 헤더를 그 함수가
+ * 채워주지만 여기선 직접 채운다.
+ */
+int bt_esl_c_ping_op_pawr(uint16_t esl_addr)
+{
+	uint8_t command[ESL_ECP_COMMAND_MAX_LEN];
+
+	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+	command[0] = OP_PING;
+	command[1] = LOW_BYTE(esl_addr);
+	return esl_c_push_sync_buf(command, ESL_OP_HEADER_LEN, GROUPID_BYTE(esl_addr));
+}
+
+int bt_esl_c_service_reset_pawr(uint16_t esl_addr)
+{
+	uint8_t command[ESL_ECP_COMMAND_MAX_LEN];
+
+	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+	command[0] = OP_SERVICE_RESET;
+	command[1] = LOW_BYTE(esl_addr);
+	return esl_c_push_sync_buf(command, ESL_OP_HEADER_LEN, GROUPID_BYTE(esl_addr));
+}
+
+int bt_esl_c_factory_reset_pawr(uint16_t esl_addr)
+{
+	uint8_t command[ESL_ECP_COMMAND_MAX_LEN];
+
+	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+	command[0] = OP_FACTORY_RESET;
+	command[1] = LOW_BYTE(esl_addr);
+	return esl_c_push_sync_buf(command, ESL_OP_HEADER_LEN, GROUPID_BYTE(esl_addr));
+}
+
+int bt_esl_c_read_sensor_pawr(uint16_t esl_addr, uint8_t sensor_idx)
+{
+	uint8_t command[ESL_ECP_COMMAND_MAX_LEN];
+
+	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+	command[0] = OP_READ_SENSOR_DATA;
+	command[1] = LOW_BYTE(esl_addr);
+	command[2] = sensor_idx;
+	return esl_c_push_sync_buf(command, ESL_OP_HEADER_LEN + 1, GROUPID_BYTE(esl_addr));
+}
+
+int bt_esl_c_refresh_display_pawr(uint16_t esl_addr, uint8_t disp_idx)
+{
+	uint8_t command[ESL_ECP_COMMAND_MAX_LEN];
+
+	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+	command[0] = OP_REFRESH_DISPLAY;
+	command[1] = LOW_BYTE(esl_addr);
+	command[2] = disp_idx;
+	return esl_c_push_sync_buf(command, ESL_OP_HEADER_LEN + 1, GROUPID_BYTE(esl_addr));
+}
+
+int bt_esl_c_led_control_pawr(uint16_t esl_addr, uint8_t led_idx, struct led_obj *led)
+{
+	uint8_t command[ESL_ECP_COMMAND_MAX_LEN];
+
+	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+	command[0] = OP_LED_CONTROL;
+	command[1] = LOW_BYTE(esl_addr);
+	command[ESL_OP_LED_CONTROL_LED_IDX] = led_idx;
+	command[ESL_OP_LED_CONTROL_LED_COLOR_IDX] = led->color_brightness;
+	memcpy(&command[ESL_OP_LED_CONTROL_FLASHING_PATTERN], led->flash_pattern,
+	       ESL_LED_FLASH_PATTERN_LEN);
+	command[ESL_OP_LED_CONTROL_BIT_OFF_PERIOD] = led->bit_off_period;
+	command[ESL_OP_LED_CONTROL_BIT_ON_PERIOD] = led->bit_on_period;
+	pack_repeat_type_duration(&command[ESL_OP_LED_CONTROL_REPEAT_TYPE], led->repeat_type,
+				  led->repeat_duration);
+
+	return esl_c_push_sync_buf(command, ESL_OP_HEADER_LEN + 11, GROUPID_BYTE(esl_addr));
+}
+
 static void esl_c_sync_buffer_init(void)
 {
 	LOG_INF("size sync_buf %d total %d", sizeof(struct bt_esl_sync_buffer),
@@ -2447,41 +2860,47 @@ static void setup_pawr_adv(void)
 	int err;
 	/* Create a non-connectable non-scannable advertising set */
 	struct bt_le_adv_param *adv_param;
-	struct bt_le_per_adv_param param;
 
 	if (is_pawr_init) {
 		return;
 	}
 
-	/**
-	 * Increase interval of extended to prevent collide with PAWR
-	 * when enable extended adv for sniffer.
-	 * 0x3700 = 10 * 1.76s = 10 * (128 * 11 subevent interval *1.25)
-	 **/
-	adv_param = BT_LE_ADV_PARAM(BT_LE_ADV_OPT_EXT_ADV, 0x3700, 0x3700,
-				    NULL);
-	adv_param->sid = ESL_AP_PA_SID;
+	/*
+	 * Keep the primary extended advertising set identical to the known-good
+	 * Telink AP: non-connectable/non-scannable, 1M PHY, SID 0, 200 ms.
+	 *
+	 * The periodic train is associated with this set and its SyncInfo.  The
+	 * previous code used an 8.8 s interval and stopped extended advertising as
+	 * soon as periodic advertising started.  The PAST HCI command could then
+	 * complete successfully on the AP while the Telink tag never established
+	 * the transferred PAwR synchronization.
+	 */
+	/*
+	 * Telink AP uses OWN_ADDRESS_PUBLIC for ADV_HANDLE0.  PAST transfers the
+	 * SyncInfo of this advertising set, so using Zephyr's default private
+	 * address here makes the tag receive an NRPA even when the ACL connection
+	 * itself uses the configured public identity.
+	 */
+	adv_param = BT_LE_ADV_PARAM(BT_LE_ADV_OPT_EXT_ADV |
+				    BT_LE_ADV_OPT_USE_IDENTITY |
+				    BT_LE_ADV_OPT_NO_2M,
+				    0x0140, 0x0140, NULL);
+	adv_param->sid = TELINK_COMPAT_PAWR_SID;
 	err = bt_le_ext_adv_create(adv_param, &pawr_cbs, &adv_pawr);
 	if (err != 0) {
 		LOG_ERR("Failed to create pawr advertising extended set (err %d)\n", err);
 		return;
 	}
 
-	param.interval_min = CONFIG_ESL_PAWR_INTERVAL_MIN;
-	param.interval_max = CONFIG_ESL_PAWR_INTERVAL_MAX;
-	param.options = BT_LE_PER_ADV_OPT_NONE;
-	param.num_subevents = CONFIG_ESL_CLIENT_MAX_GROUP;
-	param.subevent_interval = CONFIG_ESL_SUBEVENT_INTERVAL;
-	param.response_slot_delay = CONFIG_ESL_RESPONSE_SLOT_DELAY;
-	param.response_slot_spacing = CONFIG_ESL_RESPONSE_SLOT_SPACING;
-	param.num_response_slots = CONFIG_ESL_NUM_RESPONSE_SLOTS;
-
-	/* Set periodic advertising parameters */
-	err = bt_le_per_adv_set_param(adv_pawr, &param);
+	/* Telink calls blc_ll_setExtAdvData() before enabling ADV_HANDLE0.
+	 * Keep the raw AD structure identical: complete name first, flags 0x05
+	 * second. This also gives the set the same ADI/DID lifecycle. */
+	err = bt_le_ext_adv_set_data(adv_pawr, telink_compat_pawr_ad,
+				     ARRAY_SIZE(telink_compat_pawr_ad), NULL, 0);
 	if (err != 0) {
-		LOG_ERR("Failed to set periodic advertising with response parameters"
-			" (err %d)\n",
+		LOG_ERR("Failed to set Telink-compatible extended advertising data (err %d)",
 			err);
+		return;
 	}
 
 	is_pawr_init = true;
@@ -2489,6 +2908,13 @@ static void setup_pawr_adv(void)
 
 void pawr_request(struct bt_le_ext_adv *adv, const struct bt_le_per_adv_data_request *request)
 {
+	static uint32_t request_count;
+
+	request_count++;
+	if (request_count <= 3 || (request_count % 10) == 0) {
+		LOG_INF("PAwR data request #%u: start %u count %u", request_count, request->start,
+			request->count);
+	}
 	LOG_DBG("req evt %d %d", request->start, request->count);
 	esl_ap_sync_fill_buf_work.info = *request;
 	(void)k_work_submit_to_queue(&pawr_work_q, &esl_ap_sync_fill_buf_work.work);
@@ -2537,6 +2963,7 @@ void esl_ap_pawr_work_fn(struct k_work *work)
 {
 	int err;
 	uint8_t adv_handle;
+	struct bt_le_per_adv_param param = {0};
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct esl_ap_pawr_work_info *pawr_work =
 		CONTAINER_OF(dwork, struct esl_ap_pawr_work_info, work);
@@ -2565,6 +2992,29 @@ void esl_ap_pawr_work_fn(struct k_work *work)
 		return;
 	}
 
+	/* Match Telink app_start_advertising() command order:
+	 * Ext parameters -> Ext data -> Ext enable -> PAwR parameters -> PAwR enable.
+	 * setup_pawr_adv() performs the first two steps. */
+	if (!is_pawr_param_set) {
+		param.interval_min = CONFIG_ESL_PAWR_INTERVAL_MIN;
+		param.interval_max = CONFIG_ESL_PAWR_INTERVAL_MAX;
+		param.options = BT_LE_PER_ADV_OPT_NONE;
+		param.num_subevents = CONFIG_ESL_CLIENT_MAX_GROUP;
+		param.subevent_interval = CONFIG_ESL_SUBEVENT_INTERVAL;
+		param.response_slot_delay = CONFIG_ESL_RESPONSE_SLOT_DELAY;
+		param.response_slot_spacing = CONFIG_ESL_RESPONSE_SLOT_SPACING;
+		param.num_response_slots = CONFIG_ESL_NUM_RESPONSE_SLOTS;
+
+		err = bt_le_per_adv_set_param(adv_pawr, &param);
+		if (err != 0) {
+			LOG_ERR("Failed to set periodic advertising with response parameters"
+				" (err %d)",
+				err);
+			return;
+		}
+		is_pawr_param_set = true;
+	}
+
 	LOG_INF("Start ESL AP Periodic Advertising with Responses...");
 	/* Start Periodic Advertising with Responses*/
 	err = bt_le_per_adv_start(adv_pawr);
@@ -2572,7 +3022,14 @@ void esl_ap_pawr_work_fn(struct k_work *work)
 		LOG_ERR("Failed to enable periodic advertising with Responses %d", err);
 	}
 
-	bt_le_ext_adv_stop(adv_pawr);
+	/*
+	 * Do not stop the associated extended advertising set here.  Telink's AP
+	 * keeps it enabled for the lifetime of the PAwR train; stopping both is
+	 * handled by the !onoff branch above.
+	 */
+	LOG_INF("PAST SyncInfo source: adv_handle %u, public identity, SID %u",
+		adv_handle, TELINK_COMPAT_PAWR_SID);
+	LOG_INF("ESL AP Extended and Periodic Advertising are active");
 }
 
 static int esl_c_past_unsynced_tag(uint8_t conn_idx)
@@ -2647,32 +3104,74 @@ void esl_ap_config_work_fn(struct k_work *work)
 
 	CHECKIF(!check_ble_connection(esl_c_obj_l->conn[config_work->conn_idx])) {
 		LOG_ERR("no valid connection ,quit configure TAG");
-		printk("#CONFIGURED: 0,0x%02x,0x%04x\n no valid connection", config_work->conn_idx,
-		       config_work->param.esl_addr);
+		LOG_DBG("#CONFIGURED: 0,0x%02x,0x%04x no valid connection", config_work->conn_idx,
+			config_work->param.esl_addr);
+		esl_c_telink_compat_on_configured(config_work->conn_idx, config_work->param.esl_addr,
+						  false);
 		return;
 	}
+
+	/* Encryption is reported before legacy SMP key distribution is complete.
+	 * Defer all provisioning writes until pairing_complete, which is the same
+	 * boundary used by the Telink AP before it starts service discovery. */
+	if (IS_ENABLED(CONFIG_BT_ESL_SECURITY_ENABLED) &&
+	    !atomic_test_bit(bonding_complete, config_work->conn_idx)) {
+		LOG_INF("Configure deferred: SMP key distribution is still in progress");
+		k_work_reschedule_for_queue(&ap_config_work_q, &config_work->work, K_MSEC(100));
+		return;
+	}
+
+	/* 2026-07-22 코드 확인: 각 write 함수는 ATT 콜백(esl_c_write_attr)이 SET하는
+	 * write_chrc 플래그로만 "응답이 왔다"를 확인하고, 그 응답이 실제 성공인지
+	 * (last_write_chrc_err)는 아무도 안 봤다 - 그래서 태그가 write를 전부
+	 * 거부해도 이 함수는 끝까지 "성공"으로 훅을 불렀다. 4개 write 각각 직후
+	 * last_write_chrc_err를 확인해 하나라도 실패하면 configure 자체를
+	 * 실패로 보고한다. */
+	bool config_write_failed = false;
 
 	/* Write ESL Address characteristic */
 	sys_put_le16(config_work->param.esl_addr, data);
 	esl_c_obj_l->gatt[config_work->conn_idx].esl_device.esl_addr = config_work->param.esl_addr;
 	err = bt_esl_c_write_esl_addr(config_work->conn_idx, config_work->param.esl_addr);
-	if (err != 0) {
-		LOG_ERR("GATT write problem (err:%d)", err);
+	if (err != 0 || last_write_chrc_err != 0) {
+		LOG_ERR("GATT write problem (err:%d, att_err:0x%02x)", err, last_write_chrc_err);
+		config_write_failed = true;
 	}
 
 	/* Write AP Sync Key characteristic */
 	esl_c_ap_key_update(config_work->conn_idx);
+	if (last_write_chrc_err != 0) {
+		LOG_ERR("AP sync key write rejected (att_err:0x%02x)", last_write_chrc_err);
+		config_write_failed = true;
+	}
 
 	/* Write ESL Response Key characteristic */
 	esl_c_rsp_key_update(config_work->conn_idx);
+	if (last_write_chrc_err != 0) {
+		LOG_ERR("ESL response key write rejected (att_err:0x%02x)", last_write_chrc_err);
+		config_write_failed = true;
+	}
 
 	esl_c_tag_abs_timer_update(config_work->conn_idx);
-#if defined(ESL_CHRC_MULTI)
-	UNSET_FLAG(read_chrc);
-	err = bt_esl_c_read_chrc_multi(esl_c_obj_l, config_work->conn_idx);
-#else
-	err = bt_esl_c_read_chrc(esl_c_obj_l, config_work->conn_idx);
-#endif
+	if (last_write_chrc_err != 0) {
+		LOG_ERR("Current time write rejected (att_err:0x%02x)", last_write_chrc_err);
+		config_write_failed = true;
+	}
+
+	if (config_write_failed) {
+		esl_c_telink_compat_on_configured(config_work->conn_idx,
+						  config_work->param.esl_addr, false);
+		return;
+	}
+
+	/* 2026-07-22 코드 대조로 확인: Telink cmd_esl_configure(app_ap.c:811-847)의
+	 * 콜백 체인은 ESL_ADDR->AP_SYNC_KEY->RSP_KEY->CurrentTime 4개 write만 하고
+	 * display/image/sensor/led/PNPID 정보를 읽지 않는다. Nordic만 이 5개
+	 * characteristic을 추가로 읽고 있었다 - GUI로 나가는 텍스트엔 안 걸리지만
+	 * 이 read가 WAIT_FOR_FLAG로 블로킹되는 추가 GATT 왕복이라, configure가
+	 * 끝나기까지 시간이 늘어나 태그 쪽 SMP 키 분배(Central Identification 등)가
+	 * 밀리는 정황과도 맞물린다(RTT로 6초 지연 관찰) - Telink 스코프에 맞춰
+	 * 제거한다. */
 	esl_c_obj_l->gatt[config_work->conn_idx].esl_device.past_needed = true;
 	/* Save tag */
 #if defined(CONFIG_BT_ESL_TAG_STORAGE)
@@ -2681,16 +3180,28 @@ void esl_ap_config_work_fn(struct k_work *work)
 	LOG_DBG("save tag end");
 #endif /* (CONFIG_BT_ESL_TAG_STORAGE) */
 
-	/* Update Complete */
-	memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
-	err = bt_esl_c_ecp_command_send(esl_c_obj_l, command, OP_UPDATE_COMPLETE,
-					config_work->conn_idx);
-	if (err != 0) {
-		LOG_ERR("Senc ECP Update Complete (err:%d)", err);
+	/* The Nordic-native API keeps its original combined configure procedure.
+	 * Telink compatibility uses provision-only mode and sends UPDATE_COMPLETE
+	 * followed by PAST when the later `cmd upd_cmpl` command arrives. */
+	if (config_work->send_update_complete) {
+		memset(command, 0, ESL_ECP_COMMAND_MAX_LEN);
+		err = bt_esl_c_ecp_command_send(esl_c_obj_l, command, OP_UPDATE_COMPLETE,
+						config_work->conn_idx);
+		if (err != 0) {
+			LOG_ERR("Send ECP Update Complete (err:%d)", err);
+			config_write_failed = true;
+		}
 	}
 
-	printk("#CONFIGURED: 1,0x%04x,0x%04x\n", config_work->conn_idx,
-	       config_work->param.esl_addr);
+	if (config_write_failed) {
+		esl_c_telink_compat_on_configured(config_work->conn_idx,
+						  config_work->param.esl_addr, false);
+		return;
+	}
+
+	LOG_DBG("#CONFIGURED: 1,0x%04x,0x%04x", config_work->conn_idx,
+		config_work->param.esl_addr);
+	esl_c_telink_compat_on_configured(config_work->conn_idx, config_work->param.esl_addr, true);
 }
 
 int bt_c_esl_unassociate(struct bt_esl_client *esl_c, uint8_t conn_idx)
@@ -2820,7 +3331,10 @@ int esl_c_push_sync_buf(uint8_t *data, uint8_t data_len, uint8_t group_id)
 		esl_c_obj_l->sync_buf[group_id].data_len =
 			esl_compose_ad_data((esl_c_obj_l->sync_buf[group_id].data), data, data_len,
 					    esl_c_obj_l->esl_randomizer, esl_c_obj_l->esl_ap_key);
-		(void)k_work_submit_to_queue(&pawr_work_q, &esl_ap_sync_fill_buf_work.work);
+		/* 2026-07-21 밤: 여기서 즉시 k_work_submit으로 재전송을 강제하면 esl_ap_sync_fill_buf_work.info가
+		 * 마지막 컨트롤러 요청(pawr_request) 시점의 낡은 start/count라서 컨트롤러가 "Too Late"(HCI status
+		 * 0x46, opcode 0x2082)로 거부한다. 여기서는 상태만 READY_TO_PUSH로 세팅해두고, 곧이어(주기 내)
+		 * 정상적으로 들어오는 pawr_request() 콜백이 신선한 start/count로 알아서 집어가게 둔다. */
 	} else {
 		err = -EBUSY;
 	}
@@ -2937,7 +3451,7 @@ int esl_c_scanned_tag_add(const bt_addr_le_t *addr)
 		sys_slist_append(&esl_c_obj_l->scanned_tag_addr_list, &tag_addr->node);
 		memcpy(&tag_addr->addr, addr, sizeof(bt_addr_le_t));
 		tag_addr->connected = false;
-		printk("#TAG_SCANNED: 1,%s to list\n", str_addr);
+		LOG_DBG("#TAG_SCANNED: 1,%s to list", str_addr);
 		esl_c_obj_l->scanned_count++;
 		ret = 1;
 	}
@@ -2951,13 +3465,15 @@ void esl_c_list_scanned(bool dump_connected)
 	size_t idx = 0;
 	char str_addr[BT_ADDR_LE_STR_LEN];
 
+	/* Telink 호환 콘솔용 원본 억제 — 이 함수는 esl_list_tag_work_fn()이 스캔 중
+	 * 주기적으로도 호출해서(esl_client.c:1388) 원래는 항상 콘솔에 새던 노이즈. */
 	if (sys_slist_peek_head(&esl_c_obj_l->scanned_tag_addr_list) != NULL) {
-		printk("#SCANNED_TAG:\n");
+		LOG_DBG("#SCANNED_TAG:");
 		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&esl_c_obj_l->scanned_tag_addr_list, cur, next,
 						  node) {
 			if (cur && (dump_connected || !cur->connected)) {
 				bt_addr_le_to_str(&cur->addr, str_addr, sizeof(str_addr));
-				printk("[%u]\t %s connected %d\n", idx++, str_addr, cur->connected);
+				LOG_DBG("[%u] %s connected %d", idx++, str_addr, cur->connected);
 			}
 		}
 	}
@@ -3081,10 +3597,16 @@ int esl_c_get_free_conn_idx(void)
 int esl_c_connect(const bt_addr_le_t *peer_addr, uint16_t esl_addr)
 {
 	int ret;
+	/* 신규(미등록) 스캔 기반 연결 — Telink AP cmd_conn과 동일하게 100ms/latency 0. */
 	struct bt_le_conn_param *conn_param = BT_LE_CONN_PARAM(
-		(CONFIG_ESL_SUBEVENT_INTERVAL), (CONFIG_ESL_SUBEVENT_INTERVAL), 4, 400);
+		(CONFIG_ESL_SUBEVENT_INTERVAL), (CONFIG_ESL_SUBEVENT_INTERVAL), 0, 400);
+	/* 2026-07-22 코드 대조: PAwR로 이미 광고 중인(등록된) 태그 재연결(conn_v2)은
+	 * Telink AP(app_ap.c conn_v2_fun)가 CONN_INTERVAL_7P5MS(6)를 쓴다 — 신규 연결의
+	 * 100ms를 그대로 재사용하면 안 됨. latency는 Telink API 자체에 없어 0으로 맞춘다. */
+	struct bt_le_conn_param *conn_param_synced = BT_LE_CONN_PARAM(6, 6, 0, 400);
 	struct bt_conn_le_create_param *create_param = BT_CONN_LE_CREATE_PARAM(
-		BT_CONN_LE_OPT_NONE, BT_GAP_SCAN_FAST_INTERVAL, BT_GAP_SCAN_FAST_INTERVAL);
+		BT_CONN_LE_OPT_NONE, TELINK_COMPAT_SCAN_INTERVAL,
+		TELINK_COMPAT_SCAN_INTERVAL);
 	int conn_idx = esl_c_get_free_conn_idx();
 	char addr_str[BT_ADDR_LE_STR_LEN];
 
@@ -3133,7 +3655,7 @@ int esl_c_connect(const bt_addr_le_t *peer_addr, uint16_t esl_addr)
 
 		params.subevent = GROUPID_BYTE(esl_addr);
 		params.peer = peer_addr;
-		ret = bt_conn_le_create_synced(adv_pawr, &params, conn_param,
+		ret = bt_conn_le_create_synced(adv_pawr, &params, conn_param_synced,
 					       &esl_c_obj_l->conn[conn_idx]);
 		esl_c_obj_l->gatt[conn_idx].esl_device.connect_from = ACL_FROM_PAWR;
 		LOG_INF("bt_conn_le_create_synced conn_idx %d subevent %d (ret %d)\n", conn_idx,
@@ -3426,7 +3948,7 @@ int esl_c_past(uint8_t conn_idx)
 
 		bt_addr_le_copy(&cur_peer_addr, bt_conn_get_dst(esl_c_obj_l->conn[conn_idx]));
 		bt_addr_le_to_str(&cur_peer_addr, cur_peer_addr_str, sizeof(cur_peer_addr_str));
-		LOG_INF("PAST %d %s  %s", i, peer_addr_str, cur_peer_addr_str);
+		LOG_INF("PAST attempt %d %s  %s", i, peer_addr_str, cur_peer_addr_str);
 		LOG_INF("check_ble_connection %d bt_addr_le_eq %d",
 			check_ble_connection(esl_c_obj_l->conn[conn_idx]),
 			bt_addr_le_eq(&peer_addr, &cur_peer_addr));
@@ -3440,18 +3962,30 @@ int esl_c_past(uint8_t conn_idx)
 				return -EAGAIN;
 			}
 
+			/* 2026-07-21 밤: Telink 자체 AP 데모(app_ap.c:403)는 PAST의 Service_Data 필드로
+			 * 0xff를 쓴다(BT_UUID_ESL_VAL=0x1857 아님). Nordic 레퍼런스 태그(esl.c)는 이 값을
+			 * 검증 안 하지만 실제 Telink 태그 펌웨어는 검증할 수 있어 태그 쪽 값으로 맞춰 실기
+			 * 확인 중. */
 			err = bt_le_per_adv_set_info_transfer(adv_pawr, esl_c_obj_l->conn[conn_idx],
-							      BT_UUID_ESL_VAL);
+							      0xff);
 			if (!err) {
-				printk("#PAST:1,%02d\n", conn_idx);
-			} else {
-				LOG_ERR("Send PAST %02d (err %d)", conn_idx, err);
-				printk("#PAST:0,%02d,%d\n", conn_idx, err);
-				return err;
+				LOG_INF("PAST HCI complete: status 0x00 conn_idx %u", conn_idx);
+				/* 2026-07-22 코드 대조로 확인: 전송 성공(err==0)해도 여기서
+				 * break하지 않으면 루프가 RETRY_TIME까지 계속 재전송을
+				 * 반복한다(최대 약 51초, CONFIG_BT_ESL_AUTO_PAST_RETRY_TIME=30
+				 * x k_msleep 간격). Telink AP는 PAST를 한 번만 보내고 넘어가고,
+				 * 태그의 PAST syncTimeout(2초)도 짧아 재전송이 무의미한데,
+				 * GUI의 esl_configure 완료 대기(30초)보다 이 루프가 더 오래
+				 * 걸려 매번 GUI가 먼저 포기하고 disc를 보내는 상황이 RTT로
+				 * 재현됨(PAST 0~9까지 err 없이 계속 찍힘). 첫 성공 시 즉시
+				 * 반환하도록 수정. */
+				LOG_DBG("#PAST:1,%02d", conn_idx);
+				return 0;
 			}
 
-			/* Wait till next subevent interval */
-			k_msleep((CONFIG_ESL_PAWR_INTERVAL_MIN * 4 / 3));
+			LOG_ERR("Send PAST %02d (err %d)", conn_idx, err);
+			LOG_DBG("#PAST:0,%02d,%d", conn_idx, err);
+			return err;
 		} else {
 			/* Previous PAST sent to Tag successful */
 			if (i > 0) {

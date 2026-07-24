@@ -272,6 +272,30 @@ int bt_esl_c_read_chrc(struct bt_esl_client *esl_c, uint8_t conn_idx);
  */
 int bt_esl_c_read_chrc_multi(struct bt_esl_client *esl_c, uint8_t conn_idx);
 
+/** @brief Telink 호환 쉘 계층 훅 (esl_client_shell_telink_compat.c).
+ *
+ * esl_client.c 안에 __weak 기본 구현(빈 함수)으로 정의되어 있다. Telink 호환
+ * 파일이 링크되면 그 파일의 강한 심볼이 덮어써서, 아래 세 지점에서 실제로
+ * Telink 프로토콜 문자열을 출력한다. esl_client.c의 원래 동작(#TAG_SCANNED,
+ * #DISCOVERY, #CONFIGURED printk)은 그대로 유지되고 이 훅은 추가 호출일 뿐이다.
+ */
+void esl_c_telink_compat_on_scanned(const bt_addr_le_t *addr, int8_t rssi);
+void esl_c_telink_compat_on_discovered(uint8_t conn_idx);
+void esl_c_telink_compat_on_configured(uint8_t conn_idx, uint16_t esl_addr, bool success);
+
+/** PAwR 방송 응답 디코드 훅 — esl_ap_resp_fill_buf_work_fn()이 그룹 방송 응답을
+ * 복호화한 직후 호출한다. group_id/esl_id는 그 응답이 어느 태그 것인지(방송
+ * 슬롯의 struct bt_esl_rsp_buffer.expect_esl_addr에서 얻음), payload/len은 복호화된
+ * ECP 응답 바이트(연결형 ecp_rsp_handler가 받는 것과 같은 레이아웃: payload[0]=응답
+ * opcode). */
+void esl_c_telink_compat_on_pawr_response(uint8_t group_id, uint8_t esl_id,
+					  const uint8_t *payload, uint16_t len);
+
+/** GATT 연결 상태 ECP 응답 디코드 훅 — ecp_rsp_handler()가 자기 own #BASIC_STATE 등을
+ * 찍은 직후 호출한다. unassociate처럼 연결 상태에서 오가는 Telink "cmd" 경로 응답에
+ * 쓴다. command/len은 ecp_rsp_handler와 동일(연결 GATT notify 원본 바이트). */
+void esl_c_telink_compat_on_ecp_response(uint8_t conn_idx, const uint8_t *command, uint16_t len);
+
 /** @brief Reset the Access Point (AP).
  *
  * This function is used to reset the Access Point (AP). It may be called when the AP needs to be

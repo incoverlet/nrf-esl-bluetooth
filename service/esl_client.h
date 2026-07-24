@@ -343,6 +343,16 @@ int bt_esl_c_subscribe_receive(struct bt_esl_client *esl_c, uint8_t conn_idx);
  */
 void bt_esl_configure(uint8_t conn_idx, uint16_t esl_addr);
 
+/** @brief Write the four mandatory ESL configuration characteristics only.
+ *
+ * This matches the Telink `esl_configure` command. UPDATE_COMPLETE and PAST
+ * are deliberately deferred until the separate `cmd upd_cmpl` command.
+ *
+ * @param[in] conn_idx Index of ACL connection to configure ESL.
+ * @param[in] esl_addr ESL address to be configured.
+ */
+void bt_esl_configure_provision_only(uint8_t conn_idx, uint16_t esl_addr);
+
 /** @brief 3.9.2.1 Ping Operation
  *
  * This function is called when AP wants to Ping ESL TAG with ACL connection and ECP.
@@ -367,6 +377,11 @@ int bt_esl_c_ping_op(struct bt_esl_client *esl_c, uint8_t conn_idx);
  *           Otherwise, a negative error code is returned.
  */
 int bt_c_esl_unassociate(struct bt_esl_client *esl_c, uint8_t conn_idx);
+
+/** @brief SMP 본딩(키 분배까지) 완료를 esl_ap_config_work_fn에 알린다.
+ *  main.c의 bt_conn_auth_info_cb.pairing_complete에서 호출한다.
+ */
+void esl_c_pairing_complete(uint8_t conn_idx);
 
 /** @brief 3.9.2.3 Service Reset
  *
@@ -407,6 +422,9 @@ int bt_esl_c_factory_reset(struct bt_esl_client *esl_c, uint8_t conn_idx);
  *           Otherwise, a negative error code is returned.
  */
 int bt_esl_c_update_complete(struct bt_esl_client *esl_c, uint8_t conn_idx);
+
+/** Send Update Complete as an ATT Write Command for Telink compatibility. */
+int bt_esl_c_update_complete_no_rsp(struct bt_esl_client *esl_c, uint8_t conn_idx);
 
 /** @brief 3.10.2.6 Read Sensor Data
  *
@@ -455,6 +473,26 @@ int bt_esl_c_refresh_display(struct bt_esl_client *esl_c, uint8_t conn_idx, uint
 int bt_esl_c_display_control(struct bt_esl_client *esl_c, uint8_t conn_idx, uint8_t disp_idx,
 			     uint8_t img_idx, bool timed, uint32_t abs_time);
 
+/** @brief 3.9.2.8/3.9.2.9 Control Displayed Image via PAwR broadcast (no ACL connection)
+ *
+ * Same ECP command as bt_esl_c_display_control(), but pushed into the PAwR sync buffer
+ * (esl_c_push_sync_buf()) for the tag's group instead of written over an active GATT
+ * connection. Use this once a tag has synchronized to the PAwR train (PAST already
+ * transferred it off the connection) — bt_esl_c_display_control() has no conn_idx to
+ * target at that point.
+ *
+ * @param[in] esl_addr ESL address of the target tag (group id + esl id).
+ * @param[in] disp_idx Display index to change.
+ * @param[in] img_idx Image index to be displayed.
+ * @param[in] timed Change image immediately or not.
+ * @param[in] abs_time Absolute time when display needs to change. Only valid if timed is True.
+ *
+ * @retval 0 If the operation was successful.
+ *           Otherwise, a negative error code is returned.
+ */
+int bt_esl_c_display_control_pawr(uint16_t esl_addr, uint8_t disp_idx, uint8_t img_idx, bool timed,
+				  uint32_t abs_time);
+
 /** @brief 3.9.2.10/3.9.2.11 Control LED(s) in Synchronized and Updating state
  *
  * Ask ESL TAG to change LED flashing pattern.
@@ -474,6 +512,43 @@ int bt_esl_c_display_control(struct bt_esl_client *esl_c, uint8_t conn_idx, uint
  */
 int bt_esl_c_led_control(struct bt_esl_client *esl_c, uint8_t conn_idx, uint8_t led_idx,
 			 struct led_obj *led, bool timed, uint32_t abs_time);
+
+/** @name Telink 호환 계층용 PAwR 브로드캐스트 변형 (esl_client_shell_telink_compat.c 전용)
+ *
+ * bt_esl_c_display_control_pawr()와 동일 패턴 — ACL 연결 없이 esl_c_push_sync_buf()로
+ * 그룹 방송 큐에 명령 프레임을 채운다. GATT 버전(bt_esl_c_ping_op 등)과 ECP opcode/
+ * 페이로드 배치는 동일하되, esl_addr만으로 호출 가능하다(conn_idx 불필요).
+ * @{
+ */
+int bt_esl_c_ping_op_pawr(uint16_t esl_addr);
+int bt_esl_c_service_reset_pawr(uint16_t esl_addr);
+int bt_esl_c_factory_reset_pawr(uint16_t esl_addr);
+int bt_esl_c_read_sensor_pawr(uint16_t esl_addr, uint8_t sensor_idx);
+int bt_esl_c_refresh_display_pawr(uint16_t esl_addr, uint8_t disp_idx);
+int bt_esl_c_led_control_pawr(uint16_t esl_addr, uint8_t led_idx, struct led_obj *led);
+/** @} */
+
+/** @brief Telink 호환 계층용 OTS 이미지 쓰기 — 파일시스템 대신 메모리 버퍼에서 바로 전송.
+ *
+ * esl_c_obj_write_by_name()과 같은 OTS select/write 파이프라인을 쓰되, littlefs 파일을
+ * 읽는 대신 GUI가 시리얼로 흘려보낸 바이트를 그대로 사용한다(Telink 프로토콜은 이미지
+ * 바이트 자체를 명령에 실어 보내는 방식이라 파일 저장 단계가 없음).
+ *
+ * @param[in] conn_idx GATT 연결 인덱스.
+ * @param[in] tag_img_idx 태그 쪽 이미지 슬롯 번호(Nordic 자체 번호 체계, BT_OTS_OBJ_ID_MIN 기준).
+ * @param[in] data 이미지 바이트.
+ * @param[in] len 이미지 바이트 길이.
+ *
+ * @retval 0 성공. 그 외 음수 에러코드.
+ */
+int esl_c_obj_write_from_buf(uint8_t conn_idx, uint8_t tag_img_idx, const uint8_t *data, size_t len);
+
+/** @brief 부팅 시 이전 세션 본딩 키/태그 저장소를 비운다(esl_client_shell_telink_compat.c).
+ *
+ * main()에서 bt_enable()+esl_client_init() 이후에 호출해야 한다 — 그 전에는
+ * BT 스택/esl_c_obj_l이 아직 준비 안 됐다. 자세한 이유는 정의부 주석 참고.
+ */
+void telink_compat_clear_stale_state(void);
 
 /**
  * Unbond the specified ESL by BLE address.
