@@ -89,9 +89,12 @@ config ESL_NUM_RESPONSE_SLOTS
 
 config ESL_CLIENT_MAX_RESPONSE_SLOT_BUFFER
 	int "buffer how many response data single subevent"
-	range 1 23
+	range 1 128
 	help
-	  Maximun response of ESL is floor((48-1)/2) = 23
+	  Number of PAwR response slots retained per subevent.  This is a radio
+	  response capacity, not the number of standard ECP commands that fit in
+	  the 47-byte command area.  Standard two-byte commands are limited to 23,
+	  while a vendor bitmap can select more tags with one command.
 
 config ESL_CLIENT_DEFAULT_ESL_ID
 	hex "default ESL_ID for IOP. Equal to TSPX_esl_id."

@@ -25,6 +25,7 @@
 #include "esl_client_settings.h"
 #include "esl_client_tag_storage.h"
 #include "esl_dummy_cmd.h"
+#include "esl_pawr_runtime.h"
 
 LOG_MODULE_REGISTER(esl_c, CONFIG_BT_ESL_CLIENT_LOG_LEVEL);
 #define ESL_GATT_TIMEOUT K_MSEC(150)
@@ -179,12 +180,40 @@ static struct esl_ap_sync_fill_buf_work_info {
 	struct k_work work;
 	uint8_t group_id;
 	struct bt_le_per_adv_data_request info;
+	uint64_t callback_ts_us;
 } esl_ap_sync_fill_buf_work;
 
-static struct esl_ap_resp_fill_buf_work_info {
-	struct k_work work;
+struct esl_ap_resp_event {
 	struct bt_le_per_adv_response_info info;
-} esl_ap_resp_fill_buf_work;
+	uint64_t callback_ts_us;
+	uint8_t data_len;
+	uint8_t data[ESL_ENCRTYPTED_DATA_MAX_LEN];
+};
+
+BUILD_ASSERT(CONFIG_ESL_CLIENT_MAX_RESPONSE_SLOT_BUFFER >= CONFIG_ESL_NUM_RESPONSE_SLOTS,
+	     "PAwR response buffer must cover every advertised response slot");
+
+K_MSGQ_DEFINE(esl_ap_resp_msgq, sizeof(struct esl_ap_resp_event),
+	      CONFIG_ESL_CLIENT_MAX_RESPONSE_SLOT_BUFFER, sizeof(uint32_t));
+static struct k_work esl_ap_resp_fill_buf_work;
+static struct k_work esl_ap_resp_diag_work;
+static atomic_t esl_ap_resp_invalid_subevent;
+static atomic_t esl_ap_resp_invalid_slot;
+static atomic_t esl_ap_resp_oversize;
+static atomic_t esl_ap_resp_queue_overflow;
+
+/* 1M PHY packet estimate: preamble(1) + access address(4) + LL header(2) +
+ * payload + CRC(3), eight microseconds per octet. This is an estimate, not a
+ * controller-reported radio-on duration. */
+static uint32_t pawr_airtime_estimate_us(uint16_t payload_len)
+{
+	return ((uint32_t)payload_len + 10U) * 8U;
+}
+
+static uint64_t pawr_timestamp_us(void)
+{
+	return k_cyc_to_us_floor64(k_cycle_get_64());
+}
 
 #if defined(CONFIG_BT_ESL_TAG_STORAGE)
 static struct esl_tag_load_work_info {
@@ -342,6 +371,30 @@ int esl_c_push_sync_to_controller(uint8_t group_id, uint8_t count)
 				esl_c_obj_l->sync_buf[subevent_data_params[i].subevent].status =
 					SYNC_READY_TO_PUSH;
 			}
+		} else {
+			for (size_t i = 0; i < num_subevents; i++) {
+				struct esl_pawr_frame_record frame;
+				uint8_t subevent = subevent_data_params[i].subevent;
+				uint16_t payload_len = subevent_data_params[i].data->len;
+
+				printk("#PAWR_TELEM:v=1,event=subevent_set,ts_us=%llu,subevent=%u,"
+				       "slot_start=%u,slot_count=%u,len=%u,phy=1M,airtime_est_us=%u\n",
+				       pawr_timestamp_us(), subevent,
+				       subevent_data_params[i].response_slot_start,
+				       subevent_data_params[i].response_slot_count, payload_len,
+				       pawr_airtime_estimate_us(payload_len));
+
+				if (esl_pawr_runtime_get_staged(
+					    subevent, &frame) == 0) {
+					(void)esl_pawr_runtime_mark_on_air(
+						frame.request.ap_boot_id,
+						frame.request.frame_seq,
+						k_uptime_get_32());
+					LOG_INF("PAwR frame on air: seq %u group %u",
+						frame.request.frame_seq,
+						frame.request.group_id);
+				}
+			}
 		}
 	}
 
@@ -356,71 +409,143 @@ static void esl_ap_sync_fill_buf_work_fn(struct k_work *work)
 {
 	struct esl_ap_sync_fill_buf_work_info *sync_buf_work =
 		CONTAINER_OF(work, struct esl_ap_sync_fill_buf_work_info, work);
+
+	printk("#PAWR_TELEM:v=1,event=data_request,ts_us=%llu,start=%u,count=%u\n",
+	       sync_buf_work->callback_ts_us, sync_buf_work->info.start,
+	       sync_buf_work->info.count);
+
+	for (uint8_t i = 0; i < sync_buf_work->info.count; i++) {
+		uint8_t subevent =
+			(sync_buf_work->info.start + i) % CONFIG_ESL_CLIENT_MAX_GROUP;
+		struct esl_pawr_frame_record frame;
+
+		if (esl_pawr_runtime_take_ready(subevent, k_uptime_get_32(), &frame) != 0) {
+			continue;
+		}
+		if (esl_c_push_sync_buf(frame.request.plaintext,
+					frame.request.plaintext_len,
+					frame.request.group_id) != 0) {
+			(void)esl_pawr_runtime_return_ready(frame.request.ap_boot_id,
+							   frame.request.frame_seq);
+		} else {
+			LOG_INF("PAwR frame staged: seq %u group %u",
+				frame.request.frame_seq, frame.request.group_id);
+		}
+	}
 	(void)esl_c_push_sync_to_controller(sync_buf_work->info.start, sync_buf_work->info.count);
 }
 
 static void esl_ap_resp_fill_buf_work_fn(struct k_work *work)
 {
-	struct esl_ap_resp_fill_buf_work_info *resp_buf_work =
-		CONTAINER_OF(work, struct esl_ap_resp_fill_buf_work_info, work);
-	uint8_t group_id = resp_buf_work->info.subevent;
-	uint8_t response_slot = resp_buf_work->info.response_slot;
-	struct net_buf_simple buf;
-	char decrypted_data[ESL_ENCRTYPTED_DATA_MAX_LEN];
-	size_t esl_payload_len;
-	int err;
+	struct esl_ap_resp_event event;
 
-	LOG_INF("group_id %d slot %d buf len %d", group_id, response_slot,
-		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len);
-	esl_c_obj_l->sync_buf[group_id].status = SYNC_RESP_FULL;
-	esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_slot = response_slot;
-	net_buf_simple_init_with_data(
-		&buf, esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data,
-		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len);
+	ARG_UNUSED(work);
 
-	/* Check packet rational here to reduce time in pawr recv callback */
+	while (k_msgq_get(&esl_ap_resp_msgq, &event, K_NO_WAIT) == 0) {
+		uint8_t group_id = event.info.subevent;
+		uint8_t response_slot = event.info.response_slot;
+		struct net_buf_simple buf;
+		char decrypted_data[ESL_ENCRTYPTED_DATA_MAX_LEN];
+		size_t esl_payload_len;
+		int err;
 
-	if ((esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len !=
-	     (esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data[0] + 1)) ||
-	    esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data[1] !=
-		    BT_DATA_ENCRYPTED_AD_DATA) {
-		LOG_ERR("PAWR response packet is not legit EAD AD data");
-		return;
-	}
+		printk("#PAWR_TELEM:v=1,event=response,ts_us=%llu,subevent=%u,slot=%u,"
+		       "tx_status=%u,rssi=%d,tx_power=%d,len=%u,phy=1M,airtime_est_us=%u\n",
+		       event.callback_ts_us, group_id, response_slot, event.info.tx_status,
+		       event.info.rssi, event.info.tx_power, event.data_len,
+		       pawr_airtime_estimate_us(event.data_len));
 
-	esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].status = SYNC_RESP_FULL;
-
-	esl_payload_len = BT_EAD_DECRYPTED_PAYLOAD_SIZE(buf.len) - AD_HEADER_LEN;
-	net_buf_simple_pull(&buf, AD_HEADER_LEN);
-	err = bt_ead_decrypt(
-		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_key.key.session_key,
-		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_key.key.iv, buf.data,
-		buf.len, decrypted_data);
-
-	if (err == 0) {
-		/* Copy decrypted plaintext to response buffer */
 		memcpy(esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data,
-		       decrypted_data, esl_payload_len);
-		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len = esl_payload_len;
+		       event.data, event.data_len);
+		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len =
+			event.data_len;
 
-		/* Telink 호환 콘솔에는 이 원본 진단 출력을 안 내보낸다(실기 Telink는
-		 * 이런 걸 안 찍음) — 같은 정보는 아래 esl_c_telink_compat_on_pawr_response()
-		 * 훅이 Telink 형식으로 내고, 디버깅용 원본은 LOG_DBG(RTT)로만 남긴다. */
-		LOG_DBG("#RESPONSE:%03d #SLOT:%d", group_id,
-			esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_slot);
+		LOG_INF("group_id %d slot %d buf len %d", group_id, response_slot,
+			esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len);
+		esl_c_obj_l->sync_buf[group_id].status = SYNC_RESP_FULL;
+		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_slot =
+			response_slot;
+		net_buf_simple_init_with_data(
+			&buf, esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data,
+			esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len);
 
-		LOG_HEXDUMP_DBG(esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data,
+		/* Check packet rational here to reduce time in pawr recv callback */
+		if ((esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len !=
+		     (esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data[0] + 1)) ||
+		    esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data[1] !=
+			    BT_DATA_ENCRYPTED_AD_DATA) {
+			LOG_ERR("PAWR response packet is not legit EAD AD data");
+			continue;
+		}
+
+		esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].status =
+			SYNC_RESP_FULL;
+
+		esl_payload_len = BT_EAD_DECRYPTED_PAYLOAD_SIZE(buf.len) - AD_HEADER_LEN;
+		net_buf_simple_pull(&buf, AD_HEADER_LEN);
+		err = bt_ead_decrypt(
+			esl_c_obj_l->sync_buf[group_id]
+				.rsp_buffer[response_slot]
+				.rsp_key.key.session_key,
+			esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_key.key.iv,
+			buf.data, buf.len, decrypted_data);
+
+		if (err == 0) {
+			struct esl_pawr_frame_record frame;
+			bool frame_complete;
+
+			/* Copy decrypted plaintext to response buffer */
+			memcpy(esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data,
+			       decrypted_data, esl_payload_len);
+			esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len =
+				esl_payload_len;
+
+			/* Telink 호환 콘솔에는 이 원본 진단 출력을 안 내보낸다. */
+			LOG_DBG("#RESPONSE:%03d #SLOT:%d", group_id,
+				esl_c_obj_l->sync_buf[group_id]
+					.rsp_buffer[response_slot]
+					.rsp_slot);
+			LOG_HEXDUMP_DBG(
+				esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].data,
 				esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].rsp_len,
 				"response data");
 
-		esl_c_telink_compat_on_pawr_response(
-			group_id, esl_c_obj_l->sync_buf[group_id].rsp_buffer[response_slot].expect_esl_addr,
-			(const uint8_t *)decrypted_data, (uint16_t)esl_payload_len);
+			esl_c_telink_compat_on_pawr_response(
+				group_id,
+				esl_c_obj_l->sync_buf[group_id]
+					.rsp_buffer[response_slot]
+					.expect_esl_addr,
+				(const uint8_t *)decrypted_data, (uint16_t)esl_payload_len);
 
-	} else {
-		LOG_WRN("Decrypt EAD (err %d)", err);
+			if (esl_pawr_runtime_record_response(group_id, response_slot,
+							    k_uptime_get_32(), &frame,
+							    &frame_complete) == 0 &&
+			    frame_complete) {
+				LOG_INF("PAwR frame complete: seq %u group %u",
+					frame.request.frame_seq, frame.request.group_id);
+				esl_c_obj_l->sync_buf[group_id].status = SYNC_EMPTY;
+			}
+		} else {
+			LOG_WRN("Decrypt EAD (err %d)", err);
+		}
+
 	}
+}
 
+static void esl_ap_resp_diag_work_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	atomic_val_t invalid_subevent = atomic_get(&esl_ap_resp_invalid_subevent);
+	atomic_val_t invalid_slot = atomic_get(&esl_ap_resp_invalid_slot);
+	atomic_val_t oversize = atomic_get(&esl_ap_resp_oversize);
+	atomic_val_t queue_overflow = atomic_get(&esl_ap_resp_queue_overflow);
+
+	if (invalid_subevent || invalid_slot || oversize || queue_overflow) {
+		LOG_ERR("PAwR response drop totals: subevent %ld slot %ld oversize %ld queue %ld",
+			(long)invalid_subevent, (long)invalid_slot, (long)oversize,
+			(long)queue_overflow);
+	}
 }
 /* OTS client related start */
 static struct bt_ots_client_cb otc_cb;
@@ -2945,26 +3070,47 @@ void pawr_request(struct bt_le_ext_adv *adv, const struct bt_le_per_adv_data_req
 	}
 	LOG_DBG("req evt %d %d", request->start, request->count);
 	esl_ap_sync_fill_buf_work.info = *request;
+	esl_ap_sync_fill_buf_work.callback_ts_us = pawr_timestamp_us();
 	(void)k_work_submit_to_queue(&pawr_work_q, &esl_ap_sync_fill_buf_work.work);
 }
 
 static void pawr_response(struct bt_le_ext_adv *adv, struct bt_le_per_adv_response_info *info,
 			  struct net_buf_simple *buf)
 {
+	struct esl_ap_resp_event event;
+
+	ARG_UNUSED(adv);
+
 	if (buf->len == 0) {
-		LOG_WRN("Empty response");
 		return;
 	}
 
-	memcpy(esl_c_obj_l->sync_buf[info->subevent].rsp_buffer[info->response_slot].data,
-	       buf->data, buf->len);
-	esl_c_obj_l->sync_buf[info->subevent].rsp_buffer[info->response_slot].rsp_len = buf->len;
-	esl_ap_resp_fill_buf_work.info = *info;
+	if (info->subevent >= CONFIG_ESL_CLIENT_MAX_GROUP) {
+		atomic_inc(&esl_ap_resp_invalid_subevent);
+		(void)k_work_submit(&esl_ap_resp_diag_work);
+		return;
+	}
+	if (info->response_slot >= CONFIG_ESL_CLIENT_MAX_RESPONSE_SLOT_BUFFER) {
+		atomic_inc(&esl_ap_resp_invalid_slot);
+		(void)k_work_submit(&esl_ap_resp_diag_work);
+		return;
+	}
+	if (buf->len > sizeof(event.data)) {
+		atomic_inc(&esl_ap_resp_oversize);
+		(void)k_work_submit(&esl_ap_resp_diag_work);
+		return;
+	}
 
-	(void)k_work_submit(&esl_ap_resp_fill_buf_work.work);
-	LOG_INF("Tx status %d Tx Power %d, rssi %d cte_type %d subevent %d slot %d len %d",
-		info->tx_status, info->tx_power, info->rssi, info->cte_type, info->subevent,
-		info->response_slot, buf->len);
+	event.info = *info;
+	event.callback_ts_us = pawr_timestamp_us();
+	event.data_len = buf->len;
+	memcpy(event.data, buf->data, buf->len);
+	if (k_msgq_put(&esl_ap_resp_msgq, &event, K_NO_WAIT) != 0) {
+		atomic_inc(&esl_ap_resp_queue_overflow);
+		(void)k_work_submit(&esl_ap_resp_diag_work);
+		return;
+	}
+	(void)k_work_submit(&esl_ap_resp_fill_buf_work);
 }
 
 int esl_start_pawr(void)
@@ -3381,6 +3527,69 @@ int esl_c_push_rsp_key(
 
 	return 0;
 }
+
+int esl_c_prepare_pawr_targets(uint8_t group_id, const struct esl_pawr_target *targets,
+			       uint8_t target_count)
+{
+	struct bt_esl_key_material keys[CONFIG_ESL_CLIENT_MAX_RESPONSE_SLOT_BUFFER];
+	const uint8_t zero_key[EAD_KEY_MATERIAL_LEN] = {0};
+
+	if (group_id >= CONFIG_ESL_CLIENT_MAX_GROUP || targets == NULL || target_count == 0 ||
+	    target_count > CONFIG_ESL_CLIENT_MAX_RESPONSE_SLOT_BUFFER) {
+		return -EINVAL;
+	}
+
+	memset(keys, 0, sizeof(keys));
+	for (uint8_t i = 0; i < target_count; i++) {
+		uint8_t slot = targets[i].slot;
+		uint16_t esl_addr = ((uint16_t)(group_id & 0x7f) << 8) | targets[i].eid;
+		const struct bt_esl_key_material *rsp_key = NULL;
+		int conn_idx;
+
+		if (slot >= CONFIG_ESL_CLIENT_MAX_RESPONSE_SLOT_BUFFER ||
+		    targets[i].eid == ESL_ADDR_BROADCAST) {
+			return -EINVAL;
+		}
+		conn_idx = esl_addr_to_conn_idx(esl_addr);
+		if (conn_idx >= 0 && esl_c_obj_l->conn[conn_idx] != NULL &&
+		    memcmp(esl_c_obj_l->gatt[conn_idx].esl_device.esl_rsp_key.key_v,
+			   zero_key, EAD_KEY_MATERIAL_LEN) != 0) {
+			rsp_key = &esl_c_obj_l->gatt[conn_idx].esl_device.esl_rsp_key;
+		}
+
+#if defined(CONFIG_BT_ESL_TAG_STORAGE)
+		struct bt_esl_chrc_data stored_tag = {0};
+		bt_addr_le_t ble_addr;
+
+		if (rsp_key == NULL &&
+		    find_tag_in_storage_with_esl_addr(esl_addr, &ble_addr) == 0 &&
+		    load_tag_in_storage(&ble_addr, &stored_tag) == 0 &&
+		    memcmp(stored_tag.esl_rsp_key.key_v, zero_key,
+			   EAD_KEY_MATERIAL_LEN) != 0) {
+			keys[slot] = stored_tag.esl_rsp_key;
+			rsp_key = &keys[slot];
+		}
+#endif
+		if (rsp_key == NULL) {
+			LOG_ERR("No PAwR response key for group %u EID %u slot %u",
+				group_id, targets[i].eid, slot);
+			return -ENOENT;
+		}
+		keys[slot] = *rsp_key;
+	}
+
+	for (uint8_t i = 0; i < target_count; i++) {
+		uint8_t slot = targets[i].slot;
+
+		esl_c_obj_l->sync_buf[group_id].rsp_buffer[slot].expect_esl_addr =
+			targets[i].eid;
+		esl_c_obj_l->sync_buf[group_id].rsp_buffer[slot].rsp_len = 0;
+		esl_c_obj_l->sync_buf[group_id].rsp_buffer[slot].status = SYNC_EMPTY;
+		esl_c_obj_l->sync_buf[group_id].rsp_buffer[slot].rsp_key = keys[slot];
+	}
+	return 0;
+}
+
 void esl_c_dump_sync_buf(uint8_t group_id)
 {
 	printk("#GROUP:%03d,0x", group_id);
@@ -4033,6 +4242,11 @@ int bt_esl_client_init(struct bt_esl_client *esl_c,
 		       const struct bt_esl_client_init_param *esl_c_init)
 {
 	int err;
+
+	err = esl_pawr_runtime_init();
+	if (err != 0) {
+		return err;
+	}
 	uint8_t empty_key[EAD_KEY_MATERIAL_LEN] = {0};
 	struct k_work_queue_config pawr_q_config = {
 		.name = "pawr_workq",
@@ -4089,7 +4303,8 @@ int bt_esl_client_init(struct bt_esl_client *esl_c,
 	k_work_init_delayable(&esl_ap_config_work.work, esl_ap_config_work_fn);
 	k_work_init_delayable(&esl_list_tag_work.work, esl_list_tag_work_fn);
 	k_work_init_delayable(&esl_ap_pawr_work.work, esl_ap_pawr_work_fn);
-	k_work_init(&esl_ap_resp_fill_buf_work.work, esl_ap_resp_fill_buf_work_fn);
+	k_work_init(&esl_ap_resp_fill_buf_work, esl_ap_resp_fill_buf_work_fn);
+	k_work_init(&esl_ap_resp_diag_work, esl_ap_resp_diag_work_fn);
 #if defined(CONFIG_BT_ESL_TAG_STORAGE)
 	k_work_init_delayable(&esl_tag_load_work.work, esl_tag_load_work_fn);
 #endif

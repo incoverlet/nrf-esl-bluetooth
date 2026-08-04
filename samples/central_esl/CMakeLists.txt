@@ -28,6 +28,7 @@ target_sources(app PRIVATE
 zephyr_library_sources_ifdef(
   CONFIG_BT_ESL_CLIENT
   ../../service/esl_client.c
+  ../../service/esl_pawr_runtime.c
   ../../service/esl_client_settings.c
   ../../service/esl_common.c)
 

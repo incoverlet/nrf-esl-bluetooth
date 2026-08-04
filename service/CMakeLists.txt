@@ -15,6 +15,7 @@ zephyr_sources_ifdef(CONFIG_ESL_SHELL		esl_shell.c)
 zephyr_library_sources_ifdef(
   CONFIG_BT_ESL_CLIENT
   esl_client.c
+  esl_pawr_runtime.c
   esl_client_settings.c
   esl_common.c)
 

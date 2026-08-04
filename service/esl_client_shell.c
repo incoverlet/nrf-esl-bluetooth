@@ -15,6 +15,7 @@
 #include <host/id.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/crc.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/init.h>
@@ -26,6 +27,7 @@
 #include "esl_client_internal.h"
 #include "esl_client_tag_storage.h"
 #include "esl_client_settings.h"
+#include "esl_pawr_runtime.h"
 
 LOG_MODULE_DECLARE(esl_c);
 #define ESL_SHELL_MODULE "esl_c"
@@ -337,6 +339,168 @@ static int cmd_pawr_dump_resp_buf(const struct shell *shell, size_t argc, char *
 
 	esl_c_dump_resp_buf(sync_buf_idx);
 
+	return 0;
+}
+
+static int cmd_pawr_runtime_status(const struct shell *shell, size_t argc, char *argv[])
+{
+	uint64_t boot_id = esl_pawr_runtime_boot_id();
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	shell_print(shell,
+		    "PAwR runtime boot=0x%08x%08x accepted=%u staged=%u on_air=%u "
+		    "complete=%u failed=%u cancelled=%u",
+		    (uint32_t)(boot_id >> 32), (uint32_t)boot_id,
+		    esl_pawr_runtime_count(ESL_PAWR_FRAME_ACCEPTED),
+		    esl_pawr_runtime_count(ESL_PAWR_FRAME_STAGED),
+		    esl_pawr_runtime_count(ESL_PAWR_FRAME_ON_AIR),
+		    esl_pawr_runtime_count(ESL_PAWR_FRAME_COMPLETE),
+		    esl_pawr_runtime_count(ESL_PAWR_FRAME_FAILED),
+		    esl_pawr_runtime_count(ESL_PAWR_FRAME_CANCELLED));
+	return 0;
+}
+
+static const char *runtime_submit_result_str(enum esl_pawr_submit_result result)
+{
+	switch (result) {
+	case ESL_PAWR_SUBMIT_ACCEPTED:
+		return "accepted";
+	case ESL_PAWR_SUBMIT_DUPLICATE:
+		return "duplicate";
+	case ESL_PAWR_SUBMIT_BOOT_ID_MISMATCH:
+		return "boot_id_mismatch";
+	case ESL_PAWR_SUBMIT_IDENTITY_CONFLICT:
+		return "identity_conflict";
+	case ESL_PAWR_SUBMIT_STALE_IDENTITY:
+		return "stale_identity";
+	case ESL_PAWR_SUBMIT_INVALID_FRAME:
+		return "invalid_frame";
+	case ESL_PAWR_SUBMIT_QUEUE_FULL:
+		return "queue_full";
+	case ESL_PAWR_SUBMIT_DEADLINE_EXPIRED:
+		return "deadline_expired";
+	default:
+		return "unknown";
+	}
+}
+
+/* Dongle bring-up adapter.  Production CM4 control uses the binary channel. */
+static int cmd_pawr_runtime_submit(const struct shell *shell, size_t argc, char *argv[])
+{
+	struct esl_pawr_frame_request request = {0};
+	struct esl_pawr_frame_record record;
+	enum esl_pawr_submit_result result;
+	uint32_t deadline_delta;
+	size_t payload_hex_len;
+	uint8_t target_count;
+	int err;
+
+	if (argc < 7) {
+		shell_error(shell,
+			    "runtime_submit <seq> <deadline_delta_ms> <mode> "
+			    "<plaintext_hex> <hash_64hex> <eid> [eid...]");
+		return -EINVAL;
+	}
+	target_count = argc - 6;
+	if (target_count > ARRAY_SIZE(request.targets)) {
+		return -E2BIG;
+	}
+	request.ap_boot_id = esl_pawr_runtime_boot_id();
+	request.frame_seq = (uint32_t)strtoul(argv[1], NULL, 0);
+	deadline_delta = (uint32_t)strtoul(argv[2], NULL, 0);
+	request.deadline_ms = k_uptime_get_32() + deadline_delta;
+	request.mode = (uint8_t)strtoul(argv[3], NULL, 0);
+	payload_hex_len = strlen(argv[4]);
+	if ((payload_hex_len & 1U) != 0 ||
+	    payload_hex_len / 2 > sizeof(request.plaintext) ||
+	    hex2bin(argv[4], payload_hex_len, request.plaintext,
+		    sizeof(request.plaintext)) != payload_hex_len / 2 ||
+	    strlen(argv[5]) != ESL_PAWR_FRAME_HASH_LEN * 2 ||
+	    hex2bin(argv[5], strlen(argv[5]), request.frame_hash,
+		    sizeof(request.frame_hash)) != ESL_PAWR_FRAME_HASH_LEN) {
+		shell_error(shell, "invalid plaintext/hash hex");
+		return -EINVAL;
+	}
+	request.plaintext_len = payload_hex_len / 2;
+	request.group_id = request.plaintext[0];
+	request.subevent_hint = request.group_id;
+	request.target_count = target_count;
+	request.response_slot_count = target_count;
+	for (uint8_t i = 0; i < target_count; i++) {
+		request.targets[i].slot = i;
+		request.targets[i].eid = (uint8_t)strtoul(argv[6 + i], NULL, 0);
+	}
+
+	result = esl_pawr_runtime_preflight(&request);
+	if (result == ESL_PAWR_SUBMIT_DUPLICATE) {
+		shell_print(shell, "PAwR frame duplicate seq=%u", request.frame_seq);
+		return 0;
+	}
+	if (result != ESL_PAWR_SUBMIT_ACCEPTED) {
+		shell_error(shell, "PAwR frame rejected seq=%u reason=%s",
+			    request.frame_seq, runtime_submit_result_str(result));
+		return -EINVAL;
+	}
+	err = esl_c_prepare_pawr_targets(request.group_id, request.targets,
+					 request.target_count);
+	if (err != 0) {
+		shell_error(shell, "PAwR frame rejected seq=%u reason=missing_response_key",
+			    request.frame_seq);
+		return err;
+	}
+	result = esl_pawr_runtime_submit(&request, &record);
+	if (result != ESL_PAWR_SUBMIT_ACCEPTED) {
+		shell_error(shell, "PAwR frame rejected seq=%u reason=%s",
+			    request.frame_seq, runtime_submit_result_str(result));
+		return -EINVAL;
+	}
+	shell_print(shell, "PAwR frame accepted seq=%u group=%u targets=%u deadline=%u",
+		    request.frame_seq, request.group_id, request.target_count,
+		    request.deadline_ms);
+	return 0;
+}
+
+static int cmd_pawr_runtime_get(const struct shell *shell, size_t argc, char *argv[])
+{
+	struct esl_pawr_frame_record record;
+	uint32_t seq;
+	int err;
+
+	if (argc != 2) {
+		return -EINVAL;
+	}
+	seq = (uint32_t)strtoul(argv[1], NULL, 0);
+	err = esl_pawr_runtime_get(esl_pawr_runtime_boot_id(), seq, &record);
+	if (err != 0) {
+		shell_error(shell, "PAwR frame not found seq=%u", seq);
+		return err;
+	}
+	shell_print(shell,
+		    "PAwR frame seq=%u state=%u group=%u responses=0x%08x "
+		    "accepted=%u staged=%u on_air=%u complete=%u result=%d",
+		    seq, record.state, record.request.group_id, record.response_bitmap,
+		    record.accepted_ms, record.staged_ms, record.on_air_ms,
+		    record.completed_ms, record.result);
+	return 0;
+}
+
+static int cmd_pawr_runtime_cancel(const struct shell *shell, size_t argc, char *argv[])
+{
+	uint32_t seq;
+	int err;
+
+	if (argc != 2) {
+		return -EINVAL;
+	}
+	seq = (uint32_t)strtoul(argv[1], NULL, 0);
+	err = esl_pawr_runtime_cancel(esl_pawr_runtime_boot_id(), seq,
+				      k_uptime_get_32());
+	if (err != 0) {
+		shell_error(shell, "PAwR frame cancel failed seq=%u err=%d", seq, err);
+		return err;
+	}
+	shell_print(shell, "PAwR frame cancelled seq=%u", seq);
 	return 0;
 }
 
@@ -1598,6 +1762,13 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD(dump_sync_buf, NULL, "ESL AP dump sync buffer content", cmd_pawr_dump_sync_buf),
 	SHELL_CMD(dump_resp_buf, NULL, "ESL AP dump response buffer content",
 		  cmd_pawr_dump_resp_buf),
+	SHELL_CMD(runtime_status, NULL, "Show PAwR frame runtime status",
+		  cmd_pawr_runtime_status),
+	SHELL_CMD(runtime_submit, NULL, "Submit a PAwR runtime frame (bring-up)",
+		  cmd_pawr_runtime_submit),
+	SHELL_CMD(runtime_get, NULL, "Show one PAwR runtime frame", cmd_pawr_runtime_get),
+	SHELL_CMD(runtime_cancel, NULL, "Cancel an accepted PAwR runtime frame",
+		  cmd_pawr_runtime_cancel),
 	SHELL_CMD(start_pawr, NULL, "ESL AP start PAwR", cmd_pawr_start_pawr),
 	SHELL_CMD(stop_pawr, NULL, "ESL AP stop PAwR", cmd_pawr_stop_pawr),
 	SHELL_CMD(update_pawr, NULL, "ESL AP update predefined PAwR subevent data",

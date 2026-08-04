@@ -68,10 +68,15 @@
 #include <zephyr/shell/shell.h>
 #include <zephyr/shell/shell_uart.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/sys/reboot.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/fs/fs.h>
+
+#if defined(CONFIG_SOC_NRF52840) && defined(CONFIG_BOARD_HAS_NRF5_BOOTLOADER)
+#include <hal/nrf_power.h>
+#endif
 
 #include "esl_client.h"
 #include "esl_client_internal.h"
@@ -1446,6 +1451,37 @@ static int cmd_telink_rm_esl(const struct shell *shell, size_t argc, char *argv[
 	return 0;
 }
 
+/*
+ * Ask the nRF5 USB bootloader to stay in DFU mode after reset.
+ *
+ * Both the PCA10059 factory bootloader and our signed secure bootloader
+ * recognize 0xB1 in POWER.GPREGRET as
+ * BOOTLOADER_DFU_START.  The register survives a system reset, while the
+ * bootloader consumes and clears the request before exposing its USB serial
+ * DFU port.  This gives the CM4 a software-only update entry path; SW2/J-Link
+ * remains the recovery path if the application itself can no longer run.
+ */
+static int cmd_fw_dfu(const struct shell *shell, size_t argc, char *argv[])
+{
+	ARG_UNUSED(shell);
+	ARG_UNUSED(argv);
+
+	if (argc != 1) {
+		return -EINVAL;
+	}
+
+#if defined(CONFIG_SOC_NRF52840) && defined(CONFIG_BOARD_HAS_NRF5_BOOTLOADER)
+	printk("FW_DFU:READY\n");
+	k_msleep(200);
+	nrf_power_gpregret_set(NRF_POWER, 0, 0xB1);
+	sys_reboot(SYS_REBOOT_COLD);
+	CODE_UNREACHABLE;
+#else
+	printk("FW_DFU:UNSUPPORTED\n");
+	return -ENOTSUP;
+#endif
+}
+
 /* ── 쉘 bypass 모드: 프롬프트/에코 완전 제거 ──
  * 실기 로그 대조로 확인: 진짜 Telink AP는 연결/명령 사이에 프롬프트도 에코도
  * 없이 결과 줄만 낸다. Zephyr shell은 원래 사람이 쓰는 REPL이라 SHELL_CMD_ARG_
@@ -1486,6 +1522,7 @@ static const struct telink_cmd_entry telink_cmds[] = {
 	{"ots_write", cmd_telink_ots_write},
 	{"ots_chan_send", cmd_telink_ots_chan_send},
 	{"ots_chan_close", cmd_telink_ots_chan_close},
+	{"fw_dfu", cmd_fw_dfu},
 };
 
 static void telink_dispatch_line(const struct shell *sh, char *line)

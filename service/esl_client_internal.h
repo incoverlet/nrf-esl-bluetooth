@@ -7,6 +7,8 @@
 #ifndef BT_ESL_CLIENT_INTERNAL_H_
 #define BT_ESL_CLIENT_INTERNAL_H_
 
+#include "esl_pawr_runtime.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -394,6 +396,10 @@ void esl_c_sync_buf_status(int8_t group_id);
  * @retval A negative error code is returned if there was an error while pushing the data.
  */
 int esl_c_push_sync_buf(uint8_t *data, uint8_t data_len, uint8_t group_id);
+
+/** Prepare EID and response-key slot mappings before accepting a runtime frame. */
+int esl_c_prepare_pawr_targets(uint8_t group_id, const struct esl_pawr_target *targets,
+			       uint8_t target_count);
 
 /** @brief Push response key into the response buffer of a specific group.
  *
