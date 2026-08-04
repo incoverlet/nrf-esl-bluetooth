@@ -29,6 +29,34 @@
 LOG_MODULE_REGISTER(esl_c, CONFIG_BT_ESL_CLIENT_LOG_LEVEL);
 #define ESL_GATT_TIMEOUT K_MSEC(150)
 #define ESL_CHRC_MULTI
+
+/* Make the AP discoverable by ordinary phone BLE scanners while the operator
+ * is scanning for ESL tags. This is a separate legacy, non-connectable
+ * advertising set from the PAwR extended advertising set. */
+static const struct bt_data scan_visibility_ad[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
+	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME,
+		sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+};
+
+static void esl_c_scan_visibility_set(bool visible)
+{
+	int err;
+
+	if (visible) {
+		err = bt_le_adv_start(BT_LE_ADV_NCONN_IDENTITY, scan_visibility_ad,
+				      ARRAY_SIZE(scan_visibility_ad), NULL, 0);
+		if (err != 0 && err != -EALREADY) {
+			LOG_WRN("AP scan visibility advertising failed to start (err %d)", err);
+		}
+	} else {
+		err = bt_le_adv_stop();
+		if (err != 0 && err != -EALREADY) {
+			LOG_WRN("AP scan visibility advertising failed to stop (err %d)", err);
+		}
+	}
+}
+
 CREATE_FLAG(read_disp_chrc);
 CREATE_FLAG(read_img_chrc);
 CREATE_FLAG(read_sensor_chrc);
@@ -3396,6 +3424,7 @@ void esl_c_scan(bool onoff, bool oneshot)
 		}
 
 		atomic_set_bit(&esl_c_obj_l->acl_state, ESL_C_SCANNING);
+		esl_c_scan_visibility_set(true);
 		k_work_reschedule(&esl_list_tag_work.work, K_NO_WAIT);
 
 		if (IS_ENABLED(CONFIG_BT_ESL_LED_INDICATION)) {
@@ -3410,6 +3439,7 @@ void esl_c_scan(bool onoff, bool oneshot)
 		}
 
 		atomic_clear_bit(&esl_c_obj_l->acl_state, ESL_C_SCANNING);
+		esl_c_scan_visibility_set(false);
 		k_work_cancel_delayable(&esl_list_tag_work.work);
 
 		if (IS_ENABLED(CONFIG_BT_ESL_LED_INDICATION)) {
